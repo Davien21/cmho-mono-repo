@@ -5,6 +5,7 @@ import { AdminRole } from "../admins/admins.types";
 
 export interface AuthTokenPayload extends JwtPayload {
   _id: string;
+  sid?: string;
   email?: string;
   name?: string;
   isSuperAdmin?: boolean;

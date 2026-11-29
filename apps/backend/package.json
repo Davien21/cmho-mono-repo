@@ -61,6 +61,7 @@
     "start": "tsx api/index.ts",
     "dev": "tsx watch api/index.ts",
     "seed": "tsx seeds/index.ts",
+    "seed:care": "tsx seeds/care.ts",
     "backup": "tsx scripts/backup-db.ts",
     "sync-algolia": "tsx scripts/sync-algolia.ts",
     "typecheck": "tsc --noEmit",

@@ -49,6 +49,11 @@ const schema = z.object({
   ALGOLIA_SEARCH_API_KEY: z.string(),
   // Backup Config
   ENABLE_BACKUPS: z.string().optional(),
+  // Email Config (Resend)
+  RESEND_API_KEY: z.string().optional(),
+  EMAIL_FROM: z.string().optional(),
+  // Home care: the agency's timezone, used for medication times
+  CARE_TIMEZONE: z.string(),
 });
 
 declare global {
@@ -106,6 +111,9 @@ const common = {
   ALGOLIA_SEARCH_API_KEY: process.env.ALGOLIA_SEARCH_API_KEY,
   // Backup Config
   ENABLE_BACKUPS: process.env.ENABLE_BACKUPS,
+  RESEND_API_KEY: process.env.RESEND_API_KEY,
+  EMAIL_FROM: process.env.EMAIL_FROM,
+  CARE_TIMEZONE: process.env.CARE_TIMEZONE || "Africa/Lagos",
 };
 
 const development: z.infer<typeof schema> = {

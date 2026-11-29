@@ -32,6 +32,16 @@ export const ActivityTypes = {
   CREATE_ADMIN: "create_admin",
   UPDATE_ADMIN: "update_admin",
   DISABLE_ADMIN: "disable_admin",
+
+  // Sign-in operations
+  SIGN_IN: "sign_in",
+  SIGN_OUT: "sign_out",
+  REMOTE_SIGN_OUT: "remote_sign_out",
+
+  // Home care operations
+  CARE_VIEW: "care_view",
+  CARE_CREATE: "care_create",
+  CARE_UPDATE: "care_update",
 } as const;
 
 export type ActivityType = (typeof ActivityTypes)[keyof typeof ActivityTypes];

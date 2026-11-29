@@ -19,6 +19,15 @@ import activityTrackingRouter from "../modules/activity-tracking/activity-tracki
 import notificationsRouter from "../modules/notifications/trigger_notifications.router";
 import backupsRouter from "../modules/backups/backups.router";
 import inventoryBalancesRouter from "../modules/inventory-balances/inventory-balances.router";
+import staffRouter from "../modules/staff/staff.router";
+import patientsRouter from "../modules/patients/patients.router";
+import patientDocumentsRouter from "../modules/patient-documents/patient-documents.router";
+import careRecordsRouter from "../modules/care-records/care-records.router";
+import medicationsRouter from "../modules/medications/medications.router";
+import visitsRouter from "../modules/visits/visits.router";
+import careAlertsRouter from "../modules/care-alerts/care-alerts.router";
+import careDashboardRouter from "../modules/care-dashboard/care-dashboard.router";
+import careReportsRouter from "../modules/care-reports/care-reports.router";
 
 router.use(authRouter);
 router.use(banksRouter);
@@ -38,5 +47,14 @@ router.use(activityTrackingRouter);
 router.use(notificationsRouter);
 router.use(backupsRouter);
 router.use(inventoryBalancesRouter);
+router.use(staffRouter);
+router.use(patientsRouter);
+router.use(patientDocumentsRouter);
+router.use(careRecordsRouter);
+router.use(medicationsRouter);
+router.use(visitsRouter);
+router.use(careAlertsRouter);
+router.use(careDashboardRouter);
+router.use(careReportsRouter);
 
 export default router;

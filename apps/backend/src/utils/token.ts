@@ -37,10 +37,12 @@ const generateSignUpToken = () => {
 };
 
 const generateAuthToken = (
-  user: Pick<IAdmin, "_id" | "email" | "isSuperAdmin" | "roles">
+  user: Pick<IAdmin, "_id" | "email" | "isSuperAdmin" | "roles">,
+  sessionId: string
 ): string => {
   const payload: AuthTokenPayload = {
     _id: String(user._id),
+    sid: sessionId,
     email: user.email,
     isSuperAdmin: user.isSuperAdmin,
     roles: user.roles,

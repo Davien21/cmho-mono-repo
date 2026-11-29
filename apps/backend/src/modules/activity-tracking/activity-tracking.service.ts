@@ -58,6 +58,7 @@ class ActivityTrackingService {
     limit?: number;
     page?: number;
     sort?: 1 | -1;
+    extraFilter?: Record<string, any>;
   }): Promise<{
     data: IActivityRecord[];
     total: number;
@@ -68,14 +69,15 @@ class ActivityTrackingService {
 
     const skip = (page - 1) * limit;
 
-    const filter: Record<string, any> = {};
+    const filter: Record<string, any> = { ...filters.extraFilter };
     if (module) filter.module = module;
 
     // Add regex search for description OR performer name
     if (search) {
+      const pattern = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       filter.$or = [
-        { description: { $regex: search, $options: "i" } },
-        { "performer.name": { $regex: search, $options: "i" } },
+        { description: { $regex: pattern, $options: "i" } },
+        { "performer.name": { $regex: pattern, $options: "i" } },
       ];
     }
 
