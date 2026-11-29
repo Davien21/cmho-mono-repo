@@ -81,8 +81,8 @@ const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
           isLoading && "opacity-50 cursor-not-allowed relative"
         )}
         ref={ref}
-        disabled={isLoading || props.disabled}
         {...props}
+        disabled={isLoading || props.disabled}
       >
         {children}
         {isLoading && (

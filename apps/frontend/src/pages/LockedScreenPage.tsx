@@ -3,13 +3,15 @@ import { useNavigate } from "react-router-dom";
 import { useForm, Controller } from "react-hook-form";
 import { yupResolver } from "@hookform/resolvers/yup";
 import * as yup from "yup";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import { useLoginMutation } from "@/store/auth-slice";
 import { toast } from "sonner";
 import { getRTKQueryErrorMessage } from "@/lib/utils";
 import { getLockedUser, clearLockedUser } from "@/lib/locked-user";
 import { PasswordInput } from "@/components/PasswordInput";
+import { TwoStepCodeForm } from "@/components/TwoStepCodeForm";
+import { ITwoStepChallenge } from "@/types/care";
 
 interface IFormValues {
   password: string;
@@ -25,6 +27,13 @@ const validationSchema = yup.object().shape({
 export default function LockedScreenPage() {
   const [login, { isLoading }] = useLoginMutation();
   const navigate = useNavigate();
+  const [challenge, setChallenge] = useState<ITwoStepChallenge | null>(null);
+
+  const unlock = () => {
+    clearLockedUser();
+    toast.success("Welcome back!");
+    navigate("/");
+  };
 
   // Get locked user data from localStorage
   const lockedUser = getLockedUser();
@@ -51,16 +60,15 @@ export default function LockedScreenPage() {
     if (!lockedUser) return;
 
     try {
-      await login({
+      const response = await login({
         email: lockedUser.email,
         password: data.password,
       }).unwrap();
 
-      // Clear locked user data on successful login
-      clearLockedUser();
+      if (response.data && "twoStepRequired" in response.data)
+        return setChallenge(response.data);
 
-      toast.success("Welcome back!");
-      navigate("/");
+      unlock();
     } catch (error: unknown) {
       const errorMessage = getRTKQueryErrorMessage(error);
       if (errorMessage) return toast.error(errorMessage);
@@ -77,6 +85,20 @@ export default function LockedScreenPage() {
 
   if (!lockedUser) {
     return null;
+  }
+
+  if (challenge) {
+    return (
+      <div className="h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex items-center justify-center p-4 overflow-hidden">
+        <div className="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 w-full max-w-md mx-auto">
+          <TwoStepCodeForm
+            challenge={challenge}
+            onVerified={unlock}
+            onCancel={() => setChallenge(null)}
+          />
+        </div>
+      </div>
+    );
   }
 
   // Get initials from name

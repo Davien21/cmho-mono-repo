@@ -16,6 +16,13 @@ import {
   Bell,
   Scale,
   TrendingUp,
+  HeartPulse,
+  CalendarClock,
+  IdCard,
+  TriangleAlert,
+  BarChart3,
+  ClipboardList,
+  ArrowLeftRight,
 } from "lucide-react";
 import { useNavigate, useLocation } from "react-router-dom";
 
@@ -29,7 +36,8 @@ import {
   SidebarHeader,
   SidebarRail,
 } from "@/components/ui/sidebar";
-import { useLogoutMutation } from "@/store/auth-slice";
+import { useGetCurrentUserQuery, useLogoutMutation } from "@/store/auth-slice";
+import { hasCareAccess, isCareManager, isCareOnly } from "@/lib/care";
 import {
   useGetInventoryUnitsQuery,
   useGetInventoryCategoriesQuery,
@@ -49,6 +57,103 @@ export const navigationConfig = {
       name: "Inventory Manager",
       path: "/inventory",
       icon: Package,
+    },
+    {
+      name: "Home Care",
+      path: "/care",
+      icon: HeartPulse,
+    },
+  ],
+  careNav: [
+    {
+      title: "Dashboard",
+      url: "/care",
+      icon: LayoutDashboard,
+      managerOnly: true,
+      breadcrumbs: [{ label: "Home Care", url: "/care" }],
+    },
+    {
+      title: "My day",
+      url: "/care",
+      icon: LayoutDashboard,
+      staffOnly: true,
+      breadcrumbs: [{ label: "Home Care", url: "/care" }],
+    },
+    {
+      title: "Patients",
+      url: "/care/patients",
+      icon: Users,
+      breadcrumbs: [
+        { label: "Home Care", url: "/care" },
+        { label: "Patients", url: "/care/patients" },
+      ],
+    },
+    {
+      title: "Visits",
+      url: "/care/visits",
+      icon: CalendarClock,
+      breadcrumbs: [
+        { label: "Home Care", url: "/care" },
+        { label: "Visits", url: "/care/visits" },
+      ],
+    },
+    {
+      title: "Handovers",
+      url: "/care/handovers",
+      icon: ArrowLeftRight,
+      breadcrumbs: [
+        { label: "Home Care", url: "/care" },
+        { label: "Shift handovers", url: "/care/handovers" },
+      ],
+    },
+    {
+      title: "Incidents",
+      url: "/care/incidents",
+      icon: TriangleAlert,
+      breadcrumbs: [
+        { label: "Home Care", url: "/care" },
+        { label: "Incidents", url: "/care/incidents" },
+      ],
+    },
+    {
+      title: "Staff",
+      url: "/care/staff",
+      icon: IdCard,
+      managerOnly: true,
+      breadcrumbs: [
+        { label: "Home Care", url: "/care" },
+        { label: "Staff", url: "/care/staff" },
+      ],
+    },
+    {
+      title: "Alerts",
+      url: "/care/alerts",
+      icon: Bell,
+      managerOnly: true,
+      breadcrumbs: [
+        { label: "Home Care", url: "/care" },
+        { label: "Alerts", url: "/care/alerts" },
+      ],
+    },
+    {
+      title: "Reports",
+      url: "/care/reports",
+      icon: BarChart3,
+      managerOnly: true,
+      breadcrumbs: [
+        { label: "Home Care", url: "/care" },
+        { label: "Reports", url: "/care/reports" },
+      ],
+    },
+    {
+      title: "Activity log",
+      url: "/care/activity",
+      icon: ClipboardList,
+      managerOnly: true,
+      breadcrumbs: [
+        { label: "Home Care", url: "/care" },
+        { label: "Activity log", url: "/care/activity" },
+      ],
     },
   ],
   salaryNav: [
@@ -184,6 +289,14 @@ export const navigationConfig = {
         { label: "Transfer Details", url: null }, // null means current page, not clickable
       ],
     },
+    {
+      pattern: /^\/care\/patients\/[^/]+$/,
+      breadcrumbs: [
+        { label: "Home Care", url: "/care" },
+        { label: "Patients", url: "/care/patients" },
+        { label: "Patient record", url: null },
+      ],
+    },
   ],
 };
 
@@ -196,6 +309,17 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const [logout, { isLoading: isLoggingOut }] = useLogoutMutation();
 
   const isInventoryPath = location.pathname.startsWith("/inventory");
+  const isCarePath = location.pathname.startsWith("/care");
+  const { data: userResponse } = useGetCurrentUserQuery();
+  const user = userResponse?.data;
+
+  // Care staff only get Home Care; everyone else gets it only with a care role.
+  const apps = data.apps.filter((app) =>
+    app.path === "/care" ? hasCareAccess(user) : !isCareOnly(user)
+  );
+  const careNavItems = data.careNav.filter((item) =>
+    isCareManager(user) ? !("staffOnly" in item) : !("managerOnly" in item)
+  );
 
   // Fetch counts for inventory settings submenu items
   const { data: unitsSummary } = useGetInventoryUnitsQuery(undefined, {
@@ -250,6 +374,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
         }
         return item;
       })
+    : isCarePath
+    ? careNavItems
     : data.salaryNav;
 
   const handleLogout = async () => {
@@ -264,7 +390,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   return (
     <Sidebar collapsible="icon" {...props}>
       <SidebarHeader>
-        <AppSwitcher apps={data.apps} currentApp={currentApp} />
+        <AppSwitcher apps={apps} currentApp={currentApp} />
       </SidebarHeader>
       <SidebarContent>
         <NavMain items={navItems} />

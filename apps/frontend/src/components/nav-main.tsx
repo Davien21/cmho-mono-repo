@@ -67,11 +67,14 @@ export function NavMain({ items }: { items: Item[] }) {
       <SidebarMenu>
         {items.map((item) => {
           const isSalaryRoot = item.url === "/admin";
+          const isCareHome = item.url === "/care";
           const isInventoryHome = item.url === "/inventory";
           const isInventoryItems = item.url === "/inventory/items";
           const isStockItem = item.url === "/inventory/stock";
 
-          const isActive = isSalaryRoot
+          const isActive = isCareHome
+            ? location.pathname === "/care"
+            : isSalaryRoot
             ? location.pathname === "/admin"
             : isStockItem
             ? location.pathname.startsWith("/inventory/stock")

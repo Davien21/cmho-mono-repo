@@ -15,6 +15,7 @@ import {
   SidebarProvider,
   SidebarTrigger,
 } from "@/components/ui/sidebar";
+import { skipToken } from "@reduxjs/toolkit/query";
 import ProtectedRoute from "./ProtectedRoute";
 import { useLocation, Link } from "react-router-dom";
 import {
@@ -31,10 +32,15 @@ type BreadcrumbItem = {
 export default function Layout({ children }: { children: React.ReactNode }) {
   const location = useLocation();
 
-  // Prefetch inventory units & categories globally so they're cached before use
-  useGetInventoryUnitsQuery();
-  useGetInventoryCategoriesQuery();
-  const { data: inventoryItemsResponse } = useGetInventoryItemsQuery();
+  // Prefetch inventory units & categories globally so they're cached before use.
+  // Home care staff have no access to inventory, so skip it on their pages.
+  const skip = location.pathname.startsWith("/care");
+  useGetInventoryUnitsQuery(undefined, { skip });
+  useGetInventoryCategoriesQuery(undefined, { skip });
+  const { data: inventoryItemsResponse } = useGetInventoryItemsQuery(
+    // No argument, as before, so this shares the cache entry other callers use.
+    skip ? skipToken : (undefined as unknown as Record<string, never>)
+  );
 
   // Get breadcrumbs for current route from centralized navigation config
   const getBreadcrumbs = (): BreadcrumbItem[] => {
@@ -117,6 +123,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     const allNavItems = [
       ...navigationConfig.salaryNav,
       ...navigationConfig.inventoryNav,
+      ...navigationConfig.careNav,
     ];
 
     // Find exact match first
@@ -143,8 +150,8 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     <ProtectedRoute>
       <SidebarProvider>
         <AppSidebar />
-        <SidebarInset>
-          <header className="flex h-16 shrink-0 items-center gap-2 transition-[width,height] ease-linear group-has-[[data-collapsible=icon]]/sidebar-wrapper:h-12">
+        <SidebarInset className="min-w-0">
+          <header className="flex h-16 shrink-0 print:hidden items-center gap-2 transition-[width,height] ease-linear group-has-[[data-collapsible=icon]]/sidebar-wrapper:h-12">
             <div className="flex items-center gap-2 px-4">
               <SidebarTrigger className="-ml-1" />
               <Separator orientation="vertical" className="mr-2 h-4" />
@@ -168,7 +175,9 @@ export default function Layout({ children }: { children: React.ReactNode }) {
               </Breadcrumb>
             </div>
           </header>
-          <div className="flex flex-1 flex-col gap-4 p-4 pt-0">{children}</div>
+          <div className="flex min-w-0 flex-1 flex-col gap-4 p-4 pt-0">
+            {children}
+          </div>
         </SidebarInset>
       </SidebarProvider>
     </ProtectedRoute>

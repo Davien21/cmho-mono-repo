@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Lock, LogIn } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useForm } from "react-hook-form";
@@ -7,6 +8,8 @@ import * as yup from "yup";
 import { useLoginMutation } from "@/store/auth-slice";
 import { toast } from "sonner";
 import { getRTKQueryErrorMessage } from "@/lib/utils";
+import { TwoStepCodeForm } from "@/components/TwoStepCodeForm";
+import { ITwoStepChallenge } from "@/types/care";
 
 interface IFormValues {
   email: string;
@@ -24,6 +27,7 @@ const validationSchema = yup.object().shape({
 export default function LoginPage() {
   const [login, { isLoading }] = useLoginMutation();
   const navigate = useNavigate();
+  const [challenge, setChallenge] = useState<ITwoStepChallenge | null>(null);
 
   const {
     register,
@@ -39,7 +43,10 @@ export default function LoginPage() {
 
   const onSubmit = async (data: IFormValues) => {
     try {
-      await login(data).unwrap();
+      const response = await login(data).unwrap();
+      if (response.data && "twoStepRequired" in response.data)
+        return setChallenge(response.data);
+
       navigate("/");
     } catch (error: unknown) {
       const errorMessage = getRTKQueryErrorMessage(error);
@@ -52,6 +59,14 @@ export default function LoginPage() {
   return (
     <div className="h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex items-center justify-center p-4 overflow-hidden">
       <div className="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 w-full max-w-md mx-auto">
+        {challenge ? (
+          <TwoStepCodeForm
+            challenge={challenge}
+            onVerified={() => navigate("/")}
+            onCancel={() => setChallenge(null)}
+          />
+        ) : (
+          <>
         <div className="text-center mb-6 sm:mb-8">
           <div className="mx-auto w-12 h-12 sm:w-16 sm:h-16 bg-blue-100 rounded-full flex items-center justify-center mb-4">
             <Lock className="w-6 h-6 sm:w-8 sm:h-8 text-blue-600" />
@@ -60,7 +75,7 @@ export default function LoginPage() {
             CMHO Portal
           </h1>
           <p className="text-gray-600 text-sm sm:text-base">
-            Enter your admin email and password to continue
+            Enter your email and password to continue
           </p>
         </div>
 
@@ -136,8 +151,10 @@ export default function LoginPage() {
         </form>
 
         <div className="mt-6 text-center text-xs text-gray-500">
-          Use your admin credentials to access the CMHO portal.
+          Only registered staff can sign in to the CMHO portal.
         </div>
+          </>
+        )}
       </div>
     </div>
   );

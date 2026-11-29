@@ -23,6 +23,10 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
     },
     ref
   ) => {
+    // A label must point at its input even when the caller gives no id.
+    const generatedId = React.useId();
+    const inputId = id ?? generatedId;
+
     if (type === "file") {
       return (
         <input type="file" ref={ref} hidden autoComplete="off" {...rest} />
@@ -45,14 +49,14 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
       <div className="flex flex-col gap-1">
         {label && (
           <Label
-            htmlFor={id}
+            htmlFor={inputId}
             className={cn("text-sm font-medium", labelClassName)}
           >
             {label}
           </Label>
         )}
         <input
-          id={id}
+          id={inputId}
           ref={ref}
           type={type}
           autoComplete={autoCompleteValue}

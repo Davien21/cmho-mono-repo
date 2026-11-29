@@ -131,6 +131,8 @@ export interface IGetTransfersParams {
   sort?: ESortOrder;
 }
 
+// Roles the Admin Manager can hand out. Home care roles live in types/care.ts
+// and are managed from the Home Care staff page.
 export enum AdminRole {
   INVENTORY_MANAGER = "INVENTORY_MANAGER",
   INVENTORY_EDITOR = "INVENTORY_EDITOR",
@@ -143,6 +145,8 @@ export interface IAdmin {
   isSuperAdmin: boolean;
   roles: string[];
   status: string;
+  phone?: string;
+  staff?: import("./care").IStaffProfile;
   createdAt?: string;
   updatedAt?: string;
 }

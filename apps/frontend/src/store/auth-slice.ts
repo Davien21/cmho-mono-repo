@@ -1,12 +1,19 @@
 import { IAPIResponse, IAdmin } from "@/types";
+import { ITwoStepChallenge } from "@/types/care";
 
 import { baseApi } from "@/store/api-slice";
 import { TagTypes } from "@/store/tags";
 
+// Lets the app tell a person signing out themselves from a session that was
+// ended for them, so only the second gets the "you have been signed out" notice.
+let choseToSignOut = false;
+export const didChooseToSignOut = () => choseToSignOut;
+
 export const authApi = baseApi.injectEndpoints({
   endpoints: (builder) => ({
+    // Returns the signed-in admin, or a two-step challenge to finish with verifyLoginCode.
     login: builder.mutation<
-      IAPIResponse<void>,
+      IAPIResponse<IAdmin | ITwoStepChallenge>,
       { email: string; password: string }
     >({
       query: (body) => ({
@@ -16,6 +23,7 @@ export const authApi = baseApi.injectEndpoints({
       }),
       invalidatesTags: [TagTypes.AUTH],
       async onQueryStarted(arg, { dispatch, queryFulfilled }) {
+        choseToSignOut = false;
         try {
           await queryFulfilled;
           dispatch(authApi.util.invalidateTags([TagTypes.AUTH]));
@@ -23,6 +31,27 @@ export const authApi = baseApi.injectEndpoints({
           // Handle login error if needed
         }
       },
+    }),
+    verifyLoginCode: builder.mutation<
+      IAPIResponse<IAdmin>,
+      { challengeId: string; code: string }
+    >({
+      query: (body) => ({
+        url: "/auth/verify-code",
+        method: "POST",
+        body,
+      }),
+      invalidatesTags: [TagTypes.AUTH],
+    }),
+    resendLoginCode: builder.mutation<
+      IAPIResponse<ITwoStepChallenge>,
+      { challengeId: string }
+    >({
+      query: (body) => ({
+        url: "/auth/resend-code",
+        method: "POST",
+        body,
+      }),
     }),
     verify: builder.query<IAPIResponse<void>, void>({
       query: () => ({
@@ -45,6 +74,7 @@ export const authApi = baseApi.injectEndpoints({
       }),
       invalidatesTags: [TagTypes.AUTH],
       async onQueryStarted(arg, { dispatch, queryFulfilled }) {
+        choseToSignOut = true;
         try {
           await queryFulfilled;
           dispatch(baseApi.util.resetApiState());
@@ -59,6 +89,8 @@ export const authApi = baseApi.injectEndpoints({
 export const {
   useLogoutMutation,
   useLoginMutation,
+  useVerifyLoginCodeMutation,
+  useResendLoginCodeMutation,
   useVerifyQuery,
   useGetCurrentUserQuery,
 } = authApi;

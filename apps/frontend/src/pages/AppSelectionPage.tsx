@@ -1,12 +1,22 @@
 import { useNavigate } from "react-router-dom";
-import { Package, Wallet, ArrowRight, LogOut, Sparkles } from "lucide-react";
-import { useLogoutMutation } from "@/store/auth-slice";
+import {
+  Package,
+  Wallet,
+  ArrowRight,
+  LogOut,
+  Sparkles,
+  HeartPulse,
+} from "lucide-react";
+import { useGetCurrentUserQuery, useLogoutMutation } from "@/store/auth-slice";
+import { hasCareAccess } from "@/lib/care";
 
 export default function AppSelectionPage() {
   const navigate = useNavigate();
   const [logout, { isLoading: isLoggingOut }] = useLogoutMutation();
+  const { data: userResponse } = useGetCurrentUserQuery();
+  const user = userResponse?.data;
 
-  const apps = [
+  const allApps = [
     {
       id: "salary",
       name: "Admin Manager",
@@ -38,7 +48,23 @@ export default function AppSelectionPage() {
         "Category Management",
       ],
     },
+    {
+      id: "home-care",
+      name: "Home Care",
+      description:
+        "Record patient care at home and see visits, notes and alerts as they happen",
+      icon: HeartPulse,
+      path: "/care",
+      available: true,
+      gradient: "from-rose-500 via-pink-600 to-fuchsia-600",
+      glowColor: "rose",
+      features: ["Patient Records", "Visit Scheduling", "Clinical Notes"],
+    },
   ];
+
+  const apps = allApps.filter((app) =>
+    app.id === "home-care" ? hasCareAccess(user) : true
+  );
 
   const handleAppSelect = (app: (typeof apps)[0]) => {
     if (app.available) {
@@ -106,7 +132,11 @@ export default function AppSelectionPage() {
           </div>
 
           {/* App cards */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-8 max-w-5xl mx-auto">
+          <div
+            className={`grid grid-cols-1 md:grid-cols-2 gap-8 mx-auto ${
+              apps.length > 2 ? "lg:grid-cols-3 max-w-7xl" : "max-w-5xl"
+            }`}
+          >
             {apps.map((app) => {
               const Icon = app.icon;
 

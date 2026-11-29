@@ -14,4 +14,12 @@ export enum TagTypes {
   ACTIVITY_RECORDS = "Activity_Records",
   NOTIFICATIONS = "Notifications",
   INVENTORY_BALANCES = "Inventory_Balances",
+  CARE_PATIENTS = "Care_Patients",
+  CARE_RECORDS = "Care_Records",
+  CARE_MEDICATIONS = "Care_Medications",
+  CARE_VISITS = "Care_Visits",
+  CARE_STAFF = "Care_Staff",
+  CARE_ALERTS = "Care_Alerts",
+  CARE_DOCUMENTS = "Care_Documents",
+  CARE_ACTIVITY = "Care_Activity",
 }

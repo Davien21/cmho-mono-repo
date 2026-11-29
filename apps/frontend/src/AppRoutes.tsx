@@ -18,6 +18,16 @@ import StockActivitiesPage from "@/pages/modules/inventory-manager/StockActiviti
 import ActivitiesPage from "@/pages/modules/inventory-manager/ActivitiesPage";
 import AdminActivitiesPage from "@/pages/modules/salary-manager/ActivitiesPage";
 import NotificationsPage from "@/pages/modules/inventory-manager/NotificationsPage";
+import CareHomePage from "@/pages/modules/care/CareHomePage";
+import PatientsPage from "@/pages/modules/care/PatientsPage";
+import PatientPage from "@/pages/modules/care/PatientPage";
+import VisitsPage from "@/pages/modules/care/VisitsPage";
+import StaffPage from "@/pages/modules/care/StaffPage";
+import IncidentsPage from "@/pages/modules/care/IncidentsPage";
+import HandoversPage from "@/pages/modules/care/HandoversPage";
+import AlertsPage from "@/pages/modules/care/AlertsPage";
+import ReportsPage from "@/pages/modules/care/ReportsPage";
+import CareActivityPage from "@/pages/modules/care/CareActivityPage";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import LockedScreenPage from "@/pages/LockedScreenPage";
 
@@ -49,6 +59,16 @@ export const AppRoutes = () => {
       <Route path="/inventory/stock/activities" element={<StockActivitiesPage />} />
       <Route path="/inventory/activities" element={<ActivitiesPage />} />
       <Route path="/inventory/notifications" element={<NotificationsPage />} />
+      <Route path="/care" element={<CareHomePage />} />
+      <Route path="/care/patients" element={<PatientsPage />} />
+      <Route path="/care/patients/:id" element={<PatientPage />} />
+      <Route path="/care/visits" element={<VisitsPage />} />
+      <Route path="/care/staff" element={<StaffPage />} />
+      <Route path="/care/incidents" element={<IncidentsPage />} />
+      <Route path="/care/handovers" element={<HandoversPage />} />
+      <Route path="/care/alerts" element={<AlertsPage />} />
+      <Route path="/care/reports" element={<ReportsPage />} />
+      <Route path="/care/activity" element={<CareActivityPage />} />
       <Route path="*" element={<NotFoundPage />} />
     </Routes>
   );

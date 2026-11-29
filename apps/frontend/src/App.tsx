@@ -1,4 +1,9 @@
-import { BrowserRouter, useLocation, useNavigate } from "react-router-dom";
+import {
+  BrowserRouter,
+  Navigate,
+  useLocation,
+  useNavigate,
+} from "react-router-dom";
 import { lazy, Suspense } from "react";
 
 import { AppRoutes } from "@/AppRoutes";
@@ -13,6 +18,7 @@ import { InactivityWarningModal } from "@/components/InactivityWarningModal";
 import { useGetCurrentUserQuery, useLogoutMutation } from "@/store/auth-slice";
 import { setLockedUser } from "@/lib/locked-user";
 import { toast } from "sonner";
+import { isCareOnly } from "@/lib/care";
 
 // Lazy load modals to avoid loading them on login page
 const Modals = lazy(() =>
@@ -26,6 +32,9 @@ function AppContent() {
   const navigate = useNavigate();
   const isLoginPage = location.pathname === "/login";
   const isLockedPage = location.pathname === "/locked";
+  // The shared modals load salary and inventory data, which home care staff
+  // cannot access, and no home care page uses them.
+  const isCarePage = location.pathname.startsWith("/care");
 
   // Get current user data
   const { data: currentUserData } = useGetCurrentUserQuery(undefined, {
@@ -69,12 +78,17 @@ function AppContent() {
     enabled: isInactivityTimeEnabled,
   });
 
+  // Care staff only have the Home Care app. Any other address, typed or
+  // bookmarked, takes them back to it.
+  if (isCareOnly(currentUser) && !isCarePage && !isLoginPage && !isLockedPage)
+    return <Navigate to="/care" replace />;
+
   return (
     <>
       <Toaster position="top-center" duration={3000} />
       <ModalProvider>
         <AppRoutes />
-        {!isLoginPage && (
+        {!isLoginPage && !isCarePage && (
           <Suspense fallback={null}>
             <Modals />
           </Suspense>

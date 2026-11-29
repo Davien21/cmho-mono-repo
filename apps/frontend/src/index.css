@@ -163,3 +163,10 @@ h1 {
 
 /* hsl(13.61deg 92.31% 54.12%) */
 /* hsl(217deg 100% 39%) */
+
+/* Reports and patient progress print without the app's navigation. */
+@media print {
+  .group.peer[data-side] {
+    display: none !important;
+  }
+}
