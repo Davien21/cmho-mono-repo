@@ -2,44 +2,31 @@ import { successResponse } from "../../utils/response";
 import { Request, Response } from "express";
 
 import employeeService from "../employees/employees.service";
-import { BadRequestError } from "../../config/errors";
-import { AxiosError } from "axios";
-import paystackClient from "../../lib/paystack";
+import bachsClient from "../../lib/bachs";
+import { koboToNaira } from "../../utils/money";
 
 export async function getDashboardStats(_req: Request, res: Response) {
   const employeeStats = await employeeService.getEmployeeStats();
-  const balances = await paystackClient.getAccountBalances();
-  const nairaBalance = (
-    balances.find((b) => b.currency === "NGN") || {
-      balance: 0,
-    }
-  ).balance;
+  const balance = await bachsClient.getBalance();
 
-  const balanceInNaira = nairaBalance ? nairaBalance / 100 : 0;
-
-  const result = { ...employeeStats, accountBalance: balanceInNaira };
+  const result = {
+    ...employeeStats,
+    accountBalance: koboToNaira(balance.availableKobo),
+    pendingBalance: koboToNaira(balance.pendingKobo),
+    payoutMode: bachsClient.mode,
+  };
 
   res.send(successResponse("Dashboard stats fetched successfully", result));
 }
 
-/**
- * Get account balance
- */
 export async function getAccountBalance(_req: Request, res: Response) {
-  try {
-    const balances = await paystackClient.getAccountBalances();
-    const balanceInNaira = balances[0].balance * 100;
+  const balance = await bachsClient.getBalance();
 
-    const result = { accountBalance: balanceInNaira };
+  const result = {
+    accountBalance: koboToNaira(balance.availableKobo),
+    pendingBalance: koboToNaira(balance.pendingKobo),
+    payoutMode: bachsClient.mode,
+  };
 
-    res.send(successResponse("Account balance retrieved successfully", result));
-  } catch (error: unknown) {
-    const axiosError = error as AxiosError<{ message: string }>;
-
-    if (axiosError?.response?.data?.message) {
-      throw new BadRequestError(axiosError.response.data.message);
-    }
-
-    throw new BadRequestError("Failed to retrieve account balance");
-  }
+  res.send(successResponse("Account balance retrieved successfully", result));
 }

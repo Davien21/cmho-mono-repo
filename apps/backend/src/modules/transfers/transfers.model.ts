@@ -1,10 +1,10 @@
 import mongoose from "mongoose";
 import { ITransfer } from "./transfers.types";
 import { ETransferType } from "../../lib/interfaces";
+import { PaymentProvider } from "../transactions/transactions.types";
 
 const { Schema, model } = mongoose;
 
-// Transfer Schema
 const transferSchema = new Schema<ITransfer>(
   {
     amountInKobo: {
@@ -21,10 +21,23 @@ const transferSchema = new Schema<ITransfer>(
       type: Number,
       default: 0,
     },
+    payRunKey: { type: String },
+    employees: {
+      type: [{ type: Schema.Types.ObjectId, ref: "Employee" }],
+      default: undefined,
+    },
+    provider: { type: String, enum: Object.values(PaymentProvider) },
+    mode: { type: String, enum: ["sandbox", "live"] },
   },
   {
     timestamps: true,
   }
+);
+
+// Partial, because pay runs made before the move to Bachs have no key.
+transferSchema.index(
+  { payRunKey: 1 },
+  { unique: true, partialFilterExpression: { payRunKey: { $type: "string" } } }
 );
 
 export const Transfer = model<ITransfer>("Transfer", transferSchema);

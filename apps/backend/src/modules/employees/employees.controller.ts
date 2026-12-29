@@ -3,14 +3,43 @@ import employeeService from "./employees.service";
 import { successResponse } from "../../utils/response";
 import banksService from "../banks/banks.service";
 import { IEmployee, IEmployeeBank } from "./employees.types";
-import {
-  BankAccountVerificationResult,
-  PaystackTransferRecipient,
-} from "../../lib/interfaces";
 import { GetEmployeesQuerySchema } from "./employees.validators";
-import paystackClient from "../../lib/paystack";
-import { formatBankDetails } from "../../utils/random";
 import { NotFoundError } from "../../config/errors";
+import employeePayoutAccountService from "./employee-payout-account.service";
+
+type BankInput = Partial<IEmployeeBank>;
+
+interface EmployeeInput {
+  name: string;
+  email?: string | null;
+  position: string;
+  salary: number;
+  bank?: BankInput;
+}
+
+const isSameBank = (saved: IEmployeeBank | null, input: BankInput) =>
+  saved?.bank_code === input.bank_code &&
+  saved?.account_number === input.account_number;
+
+const verifyBank = async (input: BankInput): Promise<IEmployeeBank> => {
+  const verified = await banksService.validateBank(
+    input.account_number ?? "",
+    input.bank_code ?? "",
+    input.account_name
+  );
+
+  return {
+    bank_name: input.bank_name ?? "",
+    bank_code: input.bank_code ?? "",
+    account_name: verified.account_name,
+    account_number: verified.account_number,
+  };
+};
+
+const savedMessage = (action: string, payoutSetupError: string | null) =>
+  payoutSetupError
+    ? `Employee ${action}, but their payout account is not ready: ${payoutSetupError}`
+    : `Employee ${action} successfully`;
 
 export async function getEmployees(
   req: Request<{}, {}, {}, GetEmployeesQuerySchema>,
@@ -28,76 +57,50 @@ export async function getEmployees(
 }
 
 export async function createEmployee(req: Request, res: Response) {
-  const { name, position, salary, bank: bankDetails } = req.body as IEmployee;
-  let paystackRecipient: PaystackTransferRecipient | undefined;
-  let bank: IEmployeeBank | null = null;
+  const { name, email, position, salary, bank: bankInput } =
+    req.body as EmployeeInput;
 
-  if (bankDetails) {
-    const bankVerificationData = await banksService.validateBank(
-      bankDetails.account_number,
-      bankDetails.bank_code
-    );
-
-    bank = formatBankDetails(bankVerificationData, bankDetails);
-
-    // Create Paystack recipient
-    paystackRecipient = await paystackClient.createTransferRecipient({
-      type: "nuban",
-      name,
-      account_number: bank.account_number,
-      bank_code: bank.bank_code,
-      currency: "NGN",
-    });
-  }
-
-  const paystack_recipient_code = paystackRecipient?.recipient_code || null;
+  const bank = bankInput ? await verifyBank(bankInput) : null;
 
   const employee = await employeeService.create({
     name,
+    email: email || null,
     position,
     salary,
     bank,
-    paystack_recipient_code,
   });
-  res.send(successResponse("Employee created successfully", employee));
+
+  const payoutSetupError = await employeePayoutAccountService.provisionOnSave(
+    employee.toObject()
+  );
+
+  res.send(successResponse(savedMessage("created", payoutSetupError), employee));
 }
 
 export async function updateEmployee(req: Request, res: Response) {
   const { id } = req.params;
-  const { name, position, salary, bank: bankDetails } = req.body as IEmployee;
-  let paystackRecipient: PaystackTransferRecipient | undefined;
-  let bank: IEmployeeBank | null = null;
+  const { name, email, position, salary, bank: bankInput } =
+    req.body as EmployeeInput;
 
   const employee = await employeeService.findById(id).lean();
   if (!employee) throw new NotFoundError("Employee not found");
 
-  if (bankDetails && !employee.bank) {
-    const bankVerificationData = await banksService.validateBank(
-      bankDetails.account_number,
-      bankDetails.bank_code
-    );
+  const hasNewBank = Boolean(bankInput) && !isSameBank(employee.bank, bankInput!);
+  const bank = hasNewBank ? await verifyBank(bankInput!) : employee.bank;
 
-    bank = formatBankDetails(bankVerificationData, bankDetails);
-
-    // Create Paystack recipient
-    paystackRecipient = await paystackClient.createTransferRecipient({
-      type: "nuban",
+  const updated = await employeeService
+    .update(id, {
       name,
-      account_number: bank.account_number,
-      bank_code: bank.bank_code,
-      currency: "NGN",
-    });
-  }
+      email: email === undefined ? employee.email : email || null,
+      position,
+      salary,
+      bank,
+    })
+    .lean();
 
-  const recipient_code = paystackRecipient?.recipient_code || null;
+  const payoutSetupError = updated
+    ? await employeePayoutAccountService.provisionOnSave(updated as IEmployee)
+    : null;
 
-  await employeeService.update(id, {
-    name,
-    position,
-    salary,
-    bank: bank || employee.bank,
-    paystack_recipient_code: recipient_code || employee.paystack_recipient_code,
-  });
-
-  res.send(successResponse("Employee updated successfully"));
+  res.send(successResponse(savedMessage("updated", payoutSetupError)));
 }

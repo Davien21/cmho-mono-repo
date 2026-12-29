@@ -15,11 +15,14 @@ import { openDBConnection, closeDBConnection } from "../src/config/db";
 import { CookieNames } from "./utils/cookie-names";
 import { extraHeaders } from "./middlewares/extra-headers";
 import { handleBackups } from "./services/backup.service";
+import { startPayroll } from "./modules/transfers/payroll.startup";
 
 const app = express();
 openDBConnection();
 
 handleBackups();
+
+startPayroll();
 
 parseEnv();
 

@@ -1,6 +1,5 @@
 import { Transaction } from "./transactions.model";
 import { ITransaction, TransactionStatus } from "./transactions.types";
-import mongoose from "mongoose";
 
 class TransactionsService {
   /**
@@ -119,60 +118,12 @@ class TransactionsService {
   }
 
   /**
-   * Find transaction by Paystack reference
-   */
-  async findByPaystackReference(
-    reference: string
-  ): Promise<ITransaction | null> {
-    return Transaction.findOne({ paystackTxReference: reference });
-  }
-
-  /**
-   * Update transaction status from webhook
-   */
-  async updateTransactionStatus(
-    reference: string,
-    status: TransactionStatus,
-    failureReason?: string
-  ): Promise<ITransaction | null> {
-    const updateData: any = {
-      status,
-      "paystackMeta.webhookProcessed": true,
-      "paystackMeta.webhookReceivedAt": new Date(),
-    };
-
-    if (status === TransactionStatus.SUCCESS) {
-      updateData["paystackMeta.completedAt"] = new Date();
-    }
-
-    if (failureReason) {
-      updateData["paystackMeta.failureReason"] = failureReason;
-    }
-
-    return Transaction.findOneAndUpdate(
-      { paystackTxReference: reference },
-      updateData,
-      { new: true }
-    );
-  }
-
-  /**
    * Get transactions by status
    */
   async getTransactionsByStatus(
     status: TransactionStatus
   ): Promise<ITransaction[]> {
     return Transaction.find({ status }).populate(["employee", "transfer"]);
-  }
-
-  /**
-   * Get pending transactions (for monitoring/retry purposes)
-   */
-  async getPendingTransactions(): Promise<ITransaction[]> {
-    return Transaction.find({
-      status: TransactionStatus.PENDING,
-      createdAt: { $lt: new Date(Date.now() - 5 * 60 * 1000) }, // older than 5 minutes
-    }).populate(["employee", "transfer"]);
   }
 }
 

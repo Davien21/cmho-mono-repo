@@ -2,7 +2,11 @@ import express from "express";
 const router = express.Router();
 
 import { authenticate } from "../../middlewares/authentication";
-import { getTransactions } from "./transactions.controller";
+import {
+  getTransactions,
+  retryFailedPayout,
+  returnFailedSalary,
+} from "./transactions.controller";
 import validator from "../../middlewares/validator";
 import { getTransactionsSchema } from "./transactions.validators";
 
@@ -12,5 +16,8 @@ router.get(
   validator(getTransactionsSchema, "query"),
   getTransactions
 );
+
+router.post("/transactions/:id/retry-payout", authenticate, retryFailedPayout);
+router.post("/transactions/:id/return-funds", authenticate, returnFailedSalary);
 
 export default router;

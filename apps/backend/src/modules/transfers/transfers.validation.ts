@@ -10,7 +10,14 @@ export const runTransferSchema = yup.object({
     .of(yup.string().matches(objectIdRegex, "Invalid employee ID in this list"))
     .required("Employee IDs are required")
     .min(1, "At least one employee ID is required")
-    .max(100, "A maximum of 100 employees can be paid every 5 minutes"),
+    .max(100, "A maximum of 100 employees can be paid in one run"),
+  payRunKey: yup
+    .string()
+    .required("A pay run key is required")
+    .matches(
+      /^[A-Za-z0-9_-]{8,64}$/,
+      "Pay run key must be 8 to 64 letters, numbers, hyphens or underscores"
+    ),
 });
 
 // Transfer recipient validation schema

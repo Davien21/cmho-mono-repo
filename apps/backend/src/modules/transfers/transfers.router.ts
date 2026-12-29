@@ -6,6 +6,7 @@ import {
   initiateBulkTransfers,
   getStoredTransfers,
   getTransactionsOnTransfer,
+  reconcilePendingPayments,
 } from "./transfers.controller";
 import { authenticate } from "../../middlewares/authentication";
 import { runTransferSchema, transferQuerySchema } from "./transfers.validation";
@@ -22,6 +23,8 @@ router.post(
   [authenticate, validator(runTransferSchema)],
   initiateBulkTransfers
 );
+
+router.post("/transfers/reconcile", authenticate, reconcilePendingPayments);
 
 // Database transfer routes (internal database)
 router.get(

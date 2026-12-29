@@ -35,10 +35,12 @@ const schema = z.object({
   }),
   CLOUDINARY_FOLDER: z.string(),
   CLIENT_URL: z.string(),
-  // Paystack Config
-  PAYSTACK_SECRET_KEY: z.string(),
-  // PAYSTACK_PUBLIC_KEY: z.string(),
-  // PAYSTACK_BASE_URL: z.string(),
+  // Bachs Config. Optional so the rest of the app still boots before payouts are set up.
+  BACHS_API_KEY: z
+    .string()
+    .regex(/^sk_(sandbox|live)_/, "must start with sk_sandbox_ or sk_live_")
+    .optional(),
+  BACHS_WEBHOOK_SECRET: z.string().optional(),
   // Platform Config
   PLATFORM_PASSWORD: z.string(),
   // Gemini AI Config
@@ -94,8 +96,9 @@ const common = {
     secure: false,
     sameSite: "strict" as const,
   },
-  // Paystack Config
-  PAYSTACK_SECRET_KEY: process.env.PAYSTACK_SECRET_KEY,
+  // Bachs Config
+  BACHS_API_KEY: process.env.BACHS_API_KEY?.trim() || undefined,
+  BACHS_WEBHOOK_SECRET: process.env.BACHS_WEBHOOK_SECRET?.trim() || undefined,
   // Platform Config
   PLATFORM_PASSWORD: process.env.PLATFORM_PASSWORD,
   // Gemini AI Config

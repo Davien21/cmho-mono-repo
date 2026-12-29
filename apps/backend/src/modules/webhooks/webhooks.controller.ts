@@ -1,33 +1,14 @@
 import { Request, Response } from "express";
 import { successResponse } from "../../utils/response";
-import { BadRequestError } from "../../config/errors";
 import logger from "../../config/logger";
 import webhooksService from "./webhooks.service";
 
-/**
- * Handle Paystack webhook events
- */
-export async function handlePaystackWebhook(req: Request, res: Response) {
-  // Validate webhook signature
-  webhooksService.validateWebhookSignature(req);
+// Bachs retries a delivery that answers 5xx and gives up on a 4xx, so only a delivery that
+// fails verification answers 400. A failure while handling a verified event answers 500.
+export async function handleBachsWebhook(req: Request, res: Response) {
+  const event = webhooksService.verifyBachsEvent(req.body, req.headers);
+  const outcome = await webhooksService.processBachsEvent(event);
 
-  // Parse the webhook event from raw body
-  const event = webhooksService.parseWebhookEvent(req);
-  // Process the webhook event
-  await webhooksService.processWebhook(event);
-
-  // Return success response
-  res.send(successResponse("Webhook processed successfully"));
-}
-
-/**
- * Test webhook endpoint (for development/testing)
- */
-export async function testWebhookEndpoint(req: Request, res: Response) {
-  res.json(
-    successResponse("Webhook endpoint is working", {
-      timestamp: new Date().toISOString(),
-      endpoint: "/webhooks/paystack",
-    })
-  );
+  logger.info(`Bachs webhook ${event.type} ${event.id}: ${outcome}`);
+  res.send(successResponse("Webhook received", { outcome }));
 }

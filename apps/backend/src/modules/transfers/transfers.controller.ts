@@ -2,171 +2,78 @@ import { Request, Response } from "express";
 import { BadRequestError, NotFoundError } from "../../config/errors";
 import { successResponse } from "../../utils/response";
 import transfersService from "./transfers.service";
+import payrollService from "./payroll.service";
 import { ESortOrder, ETransferType } from "../../lib/interfaces";
-import { AxiosError } from "axios";
-import employeesService from "../employees/employees.service";
 
 import { TransferQuerySchema } from "./transfers.validation";
 import {
-  createTransferRequest,
-  getErrMsgForEmployeesWithoutBank,
-  getTotalTransferAmountInKobo,
-} from "../../utils/random";
-import { IEmployeeWithBank } from "../employees/employees.types";
-import {
-  ITransaction,
+  FundsLocation,
   TransactionStatus,
 } from "../transactions/transactions.types";
-import { ITransfer } from "./transfers.types";
-import paystackClient from "../../lib/paystack";
-import mongoose from "mongoose";
 import transactionsService from "../transactions/transactions.service";
 
-const { Types } = mongoose;
 /**
- * Initiate a single transfer
+ * Pay one employee and wait for Bachs to accept the payout
  */
 export async function initiateSingleTransfer(req: Request, res: Response) {
-  try {
-    const { employeeIds } = req.body;
+  const { employeeIds, payRunKey } = req.body;
 
-    const employeeId = employeeIds[0];
+  const { transfer, resumed } = await payrollService.startPayRun({
+    employeeIds: [employeeIds[0]],
+    payRunKey,
+    type: ETransferType.SINGLE,
+  });
+  await payrollService.processPayRun(transfer._id);
 
-    const employee = await employeesService.findById(employeeId).lean();
+  const [transaction] = await transactionsService.getTransactionsByTransferId(
+    String(transfer._id)
+  );
 
-    if (!employee) throw new NotFoundError("Employee not found");
-
-    if (!employee.bank) {
-      throw new BadRequestError("Please add this employee's bank details");
-    }
-
-    if (!employee.paystack_recipient_code) {
-      throw new BadRequestError(
-        "Employee is missing a paystack recipient code"
-      );
-    }
-
-    const transferDetails = createTransferRequest(
-      employee as IEmployeeWithBank
+  if (transaction?.status === TransactionStatus.FAILED) {
+    const reason =
+      transaction.providerMeta.failureReason || "Transfer initiation failed";
+    const isHeldForEmployee =
+      transaction.fundsLocation === FundsLocation.EMPLOYEE_BALANCE;
+    throw new BadRequestError(
+      isHeldForEmployee
+        ? `${reason} The salary is held in the employee's Bachs balance: retry the payout or return it.`
+        : reason
     );
-
-    await paystackClient.initiateTransfer(transferDetails);
-
-    // Store transfer in database first
-    const transferRecord: Omit<ITransfer, "_id"> = {
-      amountInKobo: transferDetails.amountInKobo,
-      type: ETransferType.SINGLE,
-      transactionCount: 1,
-    };
-
-    const storedTransfer = await transfersService.create(transferRecord);
-    // Store transaction linked to the transfer
-    const transactionRecord: Omit<ITransaction, "_id"> = {
-      amountInKobo: transferDetails.amountInKobo,
-      transfer: storedTransfer._id,
-      employee: employee._id,
-      paystackTxReference: transferDetails.reference,
-      status: TransactionStatus.PENDING,
-      paystackMeta: {
-        webhookProcessed: false,
-      },
-    };
-
-    await transactionsService.create(transactionRecord);
-
-    await employeesService.update(employeeId, {
-      last_paid_on: new Date(),
-    });
-
-    res.send(successResponse("Transfer initiated successfully"));
-  } catch (error: unknown) {
-    console.log(error);
-    const axiosError = error as AxiosError<{ message: string; code: string }>;
-    const errorMessage = axiosError?.response?.data?.message;
-    const errorCode = axiosError?.response?.data?.code;
-
-    console.log({ errorMessage, errorCode });
-
-    if (errorMessage) throw new BadRequestError(errorMessage);
-
-    if (errorCode === "insufficient_balance") {
-      throw new BadRequestError("Insufficient balance");
-    }
-
-    throw new BadRequestError("Transfer initiation failed");
   }
+
+  const message = resumed
+    ? "This payment was already started"
+    : "Transfer initiated successfully";
+  res.send(successResponse(message, { transfer, transaction, resumed }));
 }
 
 /**
- * Initiate bulk transfers
+ * Open a pay run for several employees. The payments are sent one by one after the
+ * response, so progress is read from the transfer's transactions.
  */
 export async function initiateBulkTransfers(req: Request, res: Response) {
-  try {
-    const { employeeIds } = req.body;
+  const { employeeIds, payRunKey } = req.body;
 
-    const employees = await employeesService.findByIds(employeeIds).lean();
+  const { transfer, resumed } = await payrollService.startPayRun({
+    employeeIds,
+    payRunKey,
+    type: ETransferType.BULK,
+  });
+  payrollService.processPayRunInBackground(transfer._id);
 
-    const missingBanksErr = getErrMsgForEmployeesWithoutBank(employees);
-    if (missingBanksErr) throw new BadRequestError(missingBanksErr);
+  const message = resumed
+    ? "This pay run was already started"
+    : "Bulk payment initiated successfully";
+  res.send(successResponse(message, { transfer, resumed }));
+}
 
-    const filteredEmployees = employees as IEmployeeWithBank[];
+/**
+ * Ask Bachs for the result of every payment that is still pending
+ */
+export async function reconcilePendingPayments(_req: Request, res: Response) {
+  const summary = await payrollService.reconcile({ minAgeMs: 0 });
 
-    const bulkTransferData = filteredEmployees.map((x) =>
-      createTransferRequest(x)
-    );
-
-    // Initiate bulk transfers with Paystack
-    await paystackClient.initiateBulkTransfers(bulkTransferData);
-
-    const totalAmountInKobo = getTotalTransferAmountInKobo(bulkTransferData);
-
-    // Store transfer in database first
-    const transferRecord: Omit<ITransfer, "_id"> = {
-      amountInKobo: totalAmountInKobo,
-      type: ETransferType.BULK,
-      transactionCount: bulkTransferData.length,
-    };
-
-    const storedTransfer = await transfersService.create(transferRecord);
-
-    // Store transactions for each employee
-    const transactionRecords = bulkTransferData.map((x, i) => ({
-      amountInKobo: x.amountInKobo,
-      transfer: storedTransfer._id,
-      employee: new Types.ObjectId(employeeIds[i]),
-      paystackTxReference: x.reference,
-      status: TransactionStatus.PENDING,
-      paystackMeta: {
-        webhookProcessed: false,
-      },
-    }));
-
-    await transactionsService.createMany(transactionRecords);
-
-    await employeesService.updateMany(employeeIds, {
-      last_paid_on: new Date(),
-    });
-
-    res.send(successResponse("Bulk payment initiated successfully"));
-  } catch (error: unknown) {
-    console.log(error);
-    const axiosError = error as AxiosError<{ message: string; code: string }>;
-
-    const errorMessage = axiosError?.response?.data?.message;
-    const errorCode = axiosError?.response?.data?.code;
-
-    console.log({ errorMessage, errorCode });
-
-    if (errorMessage) throw new BadRequestError(errorMessage);
-
-    if (errorCode === "insufficient_balance") {
-      throw new BadRequestError(
-        "Insufficient balance to complete bulk transfers"
-      );
-    }
-
-    throw new BadRequestError("Bulk transfer initiation failed");
-  }
+  res.send(successResponse("Pending payments checked", summary));
 }
 
 /**
