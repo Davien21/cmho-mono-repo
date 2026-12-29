@@ -32,7 +32,25 @@ export const transactionApi = baseApi.injectEndpoints({
       },
       providesTags: [TagTypes.TRANSFER], // Using TRANSFER tag as transactions are related to transfers
     }),
+    retryFailedPayout: builder.mutation<IAPIResponse<ITransaction>, string>({
+      query: (transactionId) => ({
+        url: `/transactions/${transactionId}/retry-payout`,
+        method: "POST",
+      }),
+      invalidatesTags: [TagTypes.TRANSFER, TagTypes.DASHBOARD_STATS],
+    }),
+    returnFailedSalary: builder.mutation<IAPIResponse<ITransaction>, string>({
+      query: (transactionId) => ({
+        url: `/transactions/${transactionId}/return-funds`,
+        method: "POST",
+      }),
+      invalidatesTags: [TagTypes.TRANSFER, TagTypes.DASHBOARD_STATS],
+    }),
   }),
 });
 
-export const { useGetTransactionsQuery } = transactionApi;
+export const {
+  useGetTransactionsQuery,
+  useRetryFailedPayoutMutation,
+  useReturnFailedSalaryMutation,
+} = transactionApi;

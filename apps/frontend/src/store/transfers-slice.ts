@@ -4,6 +4,7 @@ import {
   IGetTransfersParams,
   ITransferResponse,
   ITransferDetails,
+  IPayRunRequest,
 } from "@/types";
 
 import { baseApi } from "@/store/api-slice";
@@ -33,10 +34,7 @@ export const transferApi = baseApi.injectEndpoints({
       }),
       providesTags: [TagTypes.TRANSFER],
     }),
-    singlePayment: builder.mutation<
-      IAPIResponse<any>,
-      { employeeIds: string[] }
-    >({
+    singlePayment: builder.mutation<IAPIResponse<any>, IPayRunRequest>({
       query: (body) => {
         return {
           url: "/transfers/single",
@@ -44,12 +42,13 @@ export const transferApi = baseApi.injectEndpoints({
           body,
         };
       },
-      invalidatesTags: [TagTypes.TRANSFER],
+      invalidatesTags: [
+        TagTypes.EMPLOYEE,
+        TagTypes.DASHBOARD_STATS,
+        TagTypes.TRANSFER,
+      ],
     }),
-    multiplePayments: builder.mutation<
-      IAPIResponse<any>,
-      { employeeIds: string[] }
-    >({
+    multiplePayments: builder.mutation<IAPIResponse<any>, IPayRunRequest>({
       query: (body) => ({
         url: "/transfers/multiple",
         method: "POST",

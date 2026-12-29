@@ -1,12 +1,20 @@
 import { User } from "lucide-react";
-import { formatDate, formatKobo } from "@/lib/utils";
+import { toast } from "sonner";
+import { formatDate, formatKobo, getRTKQueryErrorMessage } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  useRetryFailedPayoutMutation,
+  useReturnFailedSalaryMutation,
+} from "@/store/transactions-slice";
 
 interface Transaction {
   _id: string;
   amountInKobo: number;
   status: string;
+  fundsLocation?: string;
+  providerMeta?: { failureReason?: string | null };
   createdAt: string;
   employee: {
     name?: string;
@@ -18,6 +26,64 @@ interface PaymentsTableProps {
   transactions: Transaction[];
   isLoading?: boolean;
 }
+
+const FailedSalaryActions = ({ transaction }: { transaction: Transaction }) => {
+  const [retryPayout, { isLoading: isRetrying }] =
+    useRetryFailedPayoutMutation();
+  const [returnSalary, { isLoading: isReturning }] =
+    useReturnFailedSalaryMutation();
+
+  const isHeldForEmployee =
+    transaction.status === "failed" &&
+    transaction.fundsLocation === "employee_balance";
+  if (!isHeldForEmployee) return null;
+
+  const handleRetry = async () => {
+    try {
+      const response = await retryPayout(transaction._id).unwrap();
+      toast.success(response.message);
+    } catch (error: unknown) {
+      toast.error(getRTKQueryErrorMessage(error, "Could not retry the payout"));
+    }
+  };
+
+  const handleReturn = async () => {
+    try {
+      const response = await returnSalary(transaction._id).unwrap();
+      toast.success(response.message);
+    } catch (error: unknown) {
+      toast.error(getRTKQueryErrorMessage(error, "Could not return the salary"));
+    }
+  };
+
+  return (
+    <div className="mt-2 space-y-2">
+      <p className="text-xs text-gray-600 whitespace-normal max-w-xs">
+        {transaction.providerMeta?.failureReason} The salary is being held for
+        this employee. Correct their bank details and retry, or return it to
+        the account balance.
+      </p>
+      <div className="flex gap-2">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={handleRetry}
+          disabled={isRetrying || isReturning}
+        >
+          Retry payout
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={handleReturn}
+          disabled={isRetrying || isReturning}
+        >
+          Return to balance
+        </Button>
+      </div>
+    </div>
+  );
+};
 
 const PaymentsTable = ({
   transactions,
@@ -93,6 +159,9 @@ const PaymentsTable = ({
                       {formatDate(transaction.createdAt)}
                     </p>
                   </div>
+                  <div className="ml-10">
+                    <FailedSalaryActions transaction={transaction} />
+                  </div>
                 </div>
               </div>
             </div>
@@ -149,6 +218,7 @@ const PaymentsTable = ({
                     >
                       {transaction.status.toUpperCase()}
                     </Badge>
+                    <FailedSalaryActions transaction={transaction} />
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap text-right text-sm text-gray-600">
                     {formatDate(transaction.createdAt)}

@@ -27,11 +27,10 @@ export interface IConfirmationDialog {
 export interface IBank {
   name: string;
   code: string;
-  id: number;
 }
 
 export interface IUserBank {
-  bank_id: number;
+  bank_id?: number;
   bank_name: string;
   bank_code: string;
   account_name: string;
@@ -41,6 +40,7 @@ export interface IUserBank {
 export interface IEmployee {
   _id: string;
   name: string;
+  email?: string | null;
   salary: number;
   position: string;
   bank: IUserBank | null;
@@ -49,6 +49,7 @@ export interface IEmployee {
 
 export interface IAddEmployeeRequest {
   name: string;
+  email?: string;
   salary: number;
   position: string;
   bank?: Omit<IUserBank, "account_name" | "bank_id">;
@@ -68,6 +69,8 @@ export interface IDashboardStats {
   totalEmployees: number;
   totalMonthlySalaries: number;
   accountBalance: number;
+  pendingBalance?: number;
+  payoutMode?: "sandbox" | "live";
 }
 
 export interface RTKQueryAPIError {
@@ -78,7 +81,7 @@ export interface RTKQueryAPIError {
 export interface ITransfer {
   _id: string;
   amountInKobo: number;
-  paystackReference: string;
+  payRunKey?: string;
   transactionCount: number;
   createdAt: string;
   updatedAt: string;
@@ -91,12 +94,31 @@ export enum ITransactionStatus {
   REVERSED = "reversed",
 }
 
+export enum IFundsLocation {
+  PLATFORM = "platform",
+  EMPLOYEE_BALANCE = "employee_balance",
+  IN_TRANSIT = "in_transit",
+  BANK = "bank",
+}
+
+export interface IPayRunRequest {
+  employeeIds: string[];
+  payRunKey: string;
+}
+
 export interface ITransaction {
   _id: string;
   amountInKobo: number;
   transfer: string;
   employee: IEmployee;
   status: ITransactionStatus;
+  provider?: "paystack" | "bachs";
+  providerReference?: string;
+  fundsLocation?: IFundsLocation;
+  providerMeta?: {
+    failureReason?: string | null;
+    payoutAttempt?: number;
+  };
   __v: number;
   createdAt: string;
   updatedAt: string;

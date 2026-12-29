@@ -70,6 +70,12 @@ export const pluralizePhrase = (phrase: string, count: number) => {
   return pluralizedWords.join(" ");
 };
 
+// crypto.randomUUID only exists on https and localhost; the dev server is also opened by IP.
+export const createPayRunKey = (): string =>
+  typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 14)}`;
+
 export const getRTKQueryErrorMessage = (
   error: any,
   defaultMessage = "Something went wrong. Please try again or contact support"

@@ -23,17 +23,23 @@ import { MoneyInput } from "../MoneyInput";
 
 interface IFormValues {
   name: string;
+  email: string;
   position: string;
   salary: number;
-  bank_id: number;
+  bank_code: string;
   account_number: string;
 }
 
 const validationSchema = yup.object().shape({
   name: yup.string().required("Name is required"),
+  email: yup
+    .string()
+    .trim()
+    .email("Enter a valid email address")
+    .required("Email is required to pay this employee"),
   position: yup.string().required("Position is required"),
   salary: getYupCurrencyValidator("Salary"),
-  bank_id: yup.number().required("Bank is required"),
+  bank_code: yup.string().required("Bank is required"),
   account_number: yup.string().required("Account number is required"),
 });
 
@@ -54,9 +60,10 @@ export const UpdateEmployeeModal = () => {
 
     formMethods.reset({
       name: modal.data.name,
+      email: modal.data.email ?? "",
       position: modal.data.position,
       salary: modal.data.salary,
-      bank_id: modal.data.bank?.bank_id,
+      bank_code: modal.data.bank?.bank_code,
       account_number: modal.data.bank?.account_number,
     });
   }, [modal.isOpen, modal.data, formMethods.reset]);
@@ -138,7 +145,7 @@ const Step1Form = ({
   } = useFormContext<IFormValues>();
 
   const onSubmit = async () => {
-    const isValid = await trigger(["name", "position", "salary"]);
+    const isValid = await trigger(["name", "email", "position", "salary"]);
     if (isValid) onNext();
   };
 
@@ -149,6 +156,13 @@ const Step1Form = ({
         {...register("name")}
         placeholder={`Enter employee's full name`}
         formError={errors.name?.message}
+      />
+      <Input
+        label="Email"
+        type="email"
+        {...register("email")}
+        placeholder={`Enter employee's own email address`}
+        formError={errors.email?.message}
       />
       <Input
         label="Position"
@@ -212,8 +226,8 @@ const Step2Form = ({ onClose }: { onClose: () => void }) => {
 
     try {
       setIsSkipping(true);
-      const { name, position, salary } = getValues();
-      await updateEmployee({ name, position, salary, id }).unwrap();
+      const { name, email, position, salary } = getValues();
+      await updateEmployee({ name, email, position, salary, id }).unwrap();
       toast.success("Employee updated successfully");
       onClose();
     } catch {
@@ -227,8 +241,9 @@ const Step2Form = ({ onClose }: { onClose: () => void }) => {
     const id = modal.data?._id;
     if (!id) return;
 
-    const { name, position, salary, bank_id, account_number } = data;
-    const selectedBank = banks.find((b) => b.id === bank_id) as IBank;
+    const { name, email, position, salary, bank_code, account_number } =
+      data;
+    const selectedBank = banks.find((b) => b.code === bank_code) as IBank;
 
     try {
       const bank = {
@@ -237,7 +252,14 @@ const Step2Form = ({ onClose }: { onClose: () => void }) => {
         account_number,
       };
 
-      await updateEmployee({ name, position, salary, id, bank }).unwrap();
+      await updateEmployee({
+        name,
+        email,
+        position,
+        salary,
+        id,
+        bank,
+      }).unwrap();
       toast.success("Employee updated successfully");
       onClose();
     } catch (error: any) {
@@ -264,18 +286,18 @@ const Step2Form = ({ onClose }: { onClose: () => void }) => {
           Bank Name
         </label>
         <Controller
-          name="bank_id"
+          name="bank_code"
           control={control}
           render={({ field }) => {
             return (
               <SearchableSelect
-                options={banks.map((b) => ({ label: b.name, value: b.id }))}
+                options={banks.map((b) => ({ label: b.name, value: b.code }))}
                 value={field.value}
                 onValueChange={field.onChange}
                 placeholder="Select a bank"
                 searchPlaceholder="Search banks..."
                 emptyText="No banks found."
-                formError={errors.bank_id?.message}
+                formError={errors.bank_code?.message}
               />
             );
           }}

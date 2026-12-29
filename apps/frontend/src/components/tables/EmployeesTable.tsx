@@ -3,6 +3,7 @@ import { Edit2, DollarSign } from "lucide-react";
 import { IEmployee } from "../../types";
 import { useModalContext } from "@/contexts/modal-context";
 import {
+  createPayRunKey,
   delay,
   pluralizePhrase,
   getRTKQueryErrorMessage,
@@ -48,7 +49,7 @@ export function EmployeesTable({ employees }: EmployeesTableProps) {
     });
   };
 
-  const handlePayEmployee = async (employee: IEmployee) => {
+  const handlePayEmployee = async (employee: IEmployee, payRunKey: string) => {
     closeModal("confirmation-dialog");
 
     const loadingMessage = `Paying ${employee.name} ${formatNaira(
@@ -56,7 +57,10 @@ export function EmployeesTable({ employees }: EmployeesTableProps) {
     )}`;
     const toastId = toast.loading(loadingMessage);
     try {
-      await singlePayment({ employeeIds: [employee._id] }).unwrap();
+      await singlePayment({
+        employeeIds: [employee._id],
+        payRunKey,
+      }).unwrap();
       const successMessage = `Salary payment initiated for ${
         employee.name
       } ${formatNaira(employee.salary)}`;
@@ -69,7 +73,10 @@ export function EmployeesTable({ employees }: EmployeesTableProps) {
     }
   };
 
-  const handlePayMultipleEmployees = async (employees: IEmployee[]) => {
+  const handlePayMultipleEmployees = async (
+    employees: IEmployee[],
+    payRunKey: string
+  ) => {
     closeModal("confirmation-dialog");
     const employeeIds = employees.map((emp) => emp._id);
 
@@ -79,11 +86,13 @@ export function EmployeesTable({ employees }: EmployeesTableProps) {
 
     const toastId = toast.loading(loadingMessage);
     try {
-      await multiplePayments({ employeeIds }).unwrap();
-      const successMessage = `${employees.length} ${pluralizePhrase(
-        "employee has",
+      await multiplePayments({ employeeIds, payRunKey }).unwrap();
+      const successMessage = `Salary payments started for ${
         employees.length
-      )} been paid`;
+      } ${pluralizePhrase(
+        "employee",
+        employees.length
+      )}. Follow them in Payment History.`;
       toast.success(successMessage, { id: toastId });
     } catch (error: unknown) {
       const errorMessage = getRTKQueryErrorMessage(error);
@@ -95,25 +104,28 @@ export function EmployeesTable({ employees }: EmployeesTableProps) {
     setIsMultiSelect(false);
   };
 
+  // One key per confirmation: if the request is sent twice, the server pays once.
   const openPaymentConfirmation = (employee: IEmployee) => {
+    const payRunKey = createPayRunKey();
     openModal("confirmation-dialog", {
       title: "Confirm Payment",
       message: `Are you sure you want to pay ${employee.name} ${formatNaira(
         employee.salary
       )}?`,
-      onConfirm: async () => handlePayEmployee(employee),
+      onConfirm: async () => handlePayEmployee(employee, payRunKey),
       type: "warning",
     });
   };
 
   const openMultiplePaymentsConfirmation = (employees: IEmployee[]) => {
+    const payRunKey = createPayRunKey();
     openModal("confirmation-dialog", {
       title: "Confirm Bulk Payment",
       message: `Are you sure you want to pay ${pluralizePhrase(
         "this employee",
         employees.length
       )}?`,
-      onConfirm: async () => handlePayMultipleEmployees(employees),
+      onConfirm: async () => handlePayMultipleEmployees(employees, payRunKey),
       type: "warning",
     });
   };
