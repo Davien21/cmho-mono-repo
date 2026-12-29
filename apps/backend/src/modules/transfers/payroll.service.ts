@@ -3,6 +3,7 @@ import bachsClient, { BachsError } from "../../lib/bachs";
 import { BachsMode, BachsPayout } from "../../lib/bachs.types";
 import { ETransferType } from "../../lib/interfaces";
 import { BadRequestError, NotFoundError } from "../../config/errors";
+import { env } from "../../config/env";
 import logger from "../../config/logger";
 import { formatKoboAsNaira, nairaToKobo } from "../../utils/money";
 import Employee from "../employees/employees.model";
@@ -21,6 +22,17 @@ import { ITransfer } from "./transfers.types";
 const { Types } = mongoose;
 type ObjectId = mongoose.Types.ObjectId;
 type TransactionId = string | ObjectId;
+
+interface PayRunInput {
+  employeeIds: string[];
+  payRunKey: string;
+  type: ETransferType;
+}
+
+interface StartedPayRun {
+  transfer: ITransfer;
+  resumed: boolean;
+}
 
 export const PAYOUT_FEE_KOBO = 50_00;
 export const MIN_SALARY_KOBO = 100_00;
@@ -82,16 +94,20 @@ const isSameEmployeeSet = (saved: ObjectId[] = [], requested: string[]) =>
 
 class PayrollService {
   private isReconciling = false;
+  private lastPayRunStart: Promise<unknown> = Promise.resolve();
 
   /**
-   * Opens a pay run, or returns the one already opened with this key. Nothing is sent to
-   * Bachs here beyond the balance check: `processPayRun` moves the money.
+   * Opens a pay run, or returns the one already opened with this key. No salary
+   * is sent here, only the funding move if one is needed: `processPayRun` pays.
    */
-  async startPayRun(input: {
-    employeeIds: string[];
-    payRunKey: string;
-    type: ETransferType;
-  }): Promise<{ transfer: ITransfer; resumed: boolean }> {
+  startPayRun(input: PayRunInput): Promise<StartedPayRun> {
+    // One at a time, so a repeated request finds the first run instead of moving funds again.
+    const start = this.lastPayRunStart.then(() => this.openPayRun(input));
+    this.lastPayRunStart = start.catch(() => undefined);
+    return start;
+  }
+
+  private async openPayRun(input: PayRunInput): Promise<StartedPayRun> {
     const employeeIds = [...new Set(input.employeeIds)];
 
     const existing = await Transfer.findOne({
@@ -107,7 +123,7 @@ class PayrollService {
       (sum, employee) => sum + nairaToKobo(employee.salary),
       0
     );
-    await this.assertBalanceCovers(totalKobo, employees.length);
+    await this.ensureFunds(totalKobo, employees.length);
 
     let transfer: ITransfer;
     try {
@@ -262,16 +278,48 @@ class PayrollService {
     );
   }
 
-  private async assertBalanceCovers(totalKobo: number, headCount: number) {
+  /** What a pay run can spend: the platform balance plus the hospital's funding account. */
+  async getPayrollBalance() {
+    const platform = await bachsClient.getBalance();
+    const fundingAccountId = env.BACHS_FUNDING_ACCOUNT_ID;
+    const funding = fundingAccountId
+      ? await bachsClient.getBalance(fundingAccountId)
+      : { availableKobo: 0, pendingKobo: 0 };
+
+    return {
+      availableKobo: platform.availableKobo + funding.availableKobo,
+      pendingKobo: platform.pendingKobo + funding.pendingKobo,
+      platformAvailableKobo: platform.availableKobo,
+    };
+  }
+
+  // Salaries leave from the platform balance, so what it lacks is moved over from the funding
+  // account first. Nothing moves unless the two together cover the whole run.
+  private async ensureFunds(totalKobo: number, headCount: number) {
     const feesKobo = PAYOUT_FEE_KOBO * headCount;
     const neededKobo = totalKobo + feesKobo;
-    const { availableKobo } = await bachsClient.getBalance();
+    const { availableKobo, platformAvailableKobo } =
+      await this.getPayrollBalance();
 
-    if (availableKobo >= neededKobo) return;
+    if (availableKobo < neededKobo) {
+      throw new BadRequestError(
+        `Insufficient balance: this needs ${formatKoboAsNaira(neededKobo)} (${formatKoboAsNaira(totalKobo)} in salaries plus ${formatKoboAsNaira(feesKobo)} in payout fees), but only ${formatKoboAsNaira(availableKobo)} is available`
+      );
+    }
 
-    throw new BadRequestError(
-      `Insufficient balance: this needs ${formatKoboAsNaira(neededKobo)} (${formatKoboAsNaira(totalKobo)} in salaries plus ${formatKoboAsNaira(feesKobo)} in payout fees), but only ${formatKoboAsNaira(availableKobo)} is available`
-    );
+    const shortfallKobo = neededKobo - platformAvailableKobo;
+    if (shortfallKobo <= 0 || !env.BACHS_FUNDING_ACCOUNT_ID) return;
+
+    // A new key each time is safe: if an earlier move did land, the balance read above
+    // already includes it.
+    const moveId = `cmho-funding-${new Types.ObjectId()}`;
+    await bachsClient.returnTransfer({
+      accountId: env.BACHS_FUNDING_ACCOUNT_ID,
+      amountKobo: shortfallKobo,
+      description: "Payroll funding",
+      transferGroup: moveId,
+      idempotencyKey: moveId,
+    });
   }
 
   /** Sends every payment of a run that has not reached Bachs yet, one at a time. */

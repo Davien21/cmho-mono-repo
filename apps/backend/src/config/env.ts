@@ -41,6 +41,9 @@ const schema = z.object({
     .regex(/^sk_(sandbox|live)_/, "must start with sk_sandbox_ or sk_live_")
     .optional(),
   BACHS_WEBHOOK_SECRET: z.string().optional(),
+  // Connected account whose bank number the hospital pays into. Unset: pay runs use only the
+  // platform balance.
+  BACHS_FUNDING_ACCOUNT_ID: z.string().startsWith("acct_").optional(),
   // Platform Config
   PLATFORM_PASSWORD: z.string(),
   // Gemini AI Config
@@ -99,6 +102,8 @@ const common = {
   // Bachs Config
   BACHS_API_KEY: process.env.BACHS_API_KEY?.trim() || undefined,
   BACHS_WEBHOOK_SECRET: process.env.BACHS_WEBHOOK_SECRET?.trim() || undefined,
+  BACHS_FUNDING_ACCOUNT_ID:
+    process.env.BACHS_FUNDING_ACCOUNT_ID?.trim() || undefined,
   // Platform Config
   PLATFORM_PASSWORD: process.env.PLATFORM_PASSWORD,
   // Gemini AI Config

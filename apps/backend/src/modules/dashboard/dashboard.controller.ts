@@ -3,11 +3,12 @@ import { Request, Response } from "express";
 
 import employeeService from "../employees/employees.service";
 import bachsClient from "../../lib/bachs";
+import payrollService from "../transfers/payroll.service";
 import { koboToNaira } from "../../utils/money";
 
 export async function getDashboardStats(_req: Request, res: Response) {
   const employeeStats = await employeeService.getEmployeeStats();
-  const balance = await bachsClient.getBalance();
+  const balance = await payrollService.getPayrollBalance();
 
   const result = {
     ...employeeStats,
@@ -20,7 +21,7 @@ export async function getDashboardStats(_req: Request, res: Response) {
 }
 
 export async function getAccountBalance(_req: Request, res: Response) {
-  const balance = await bachsClient.getBalance();
+  const balance = await payrollService.getPayrollBalance();
 
   const result = {
     accountBalance: koboToNaira(balance.availableKobo),

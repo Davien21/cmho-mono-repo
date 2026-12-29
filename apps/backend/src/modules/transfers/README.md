@@ -25,7 +25,11 @@ Amounts are whole kobo inside the app and decimal naira strings (`"50000.00"`) a
 | `BACHS_API_KEY`        | `sk_sandbox_…` talks to the sandbox, `sk_live_…` moves real money.   |
 | `BACHS_WEBHOOK_SECRET` | Signing secret of the webhook endpoint that points at this API.      |
 
-Both are optional at start-up: without `BACHS_API_KEY` the rest of the app runs and the
+`BACHS_FUNDING_ACCOUNT_ID` is optional: the `acct_…` of a connected account with its own bank
+number, in the hospital's name. Its balance counts as available for payroll, and any shortfall
+on the platform is moved over (free) when a pay run starts.
+
+The first two are optional at start-up: without `BACHS_API_KEY` the rest of the app runs and the
 payroll endpoints answer `503`.
 
 Sandbox and live are separate worlds at Bachs. An employee's ids are stored per key mode
