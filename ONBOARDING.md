@@ -241,8 +241,9 @@ The application needs environment variables to run. These are configuration valu
    # Client URL (where the frontend runs)
    CLIENT_URL=http://localhost:3000
 
-   # Paystack (for payments - get from https://paystack.com/)
-   PAYSTACK_SECRET_KEY=your-paystack-secret-key
+   # Bachs (salary payouts - sandbox key from https://bachs.io, optional)
+   BACHS_API_KEY=sk_sandbox_your-bachs-sandbox-key
+   BACHS_WEBHOOK_SECRET=your-bachs-webhook-signing-secret
 
    # Platform Password (for admin operations)
    PLATFORM_PASSWORD=your-platform-password
@@ -250,7 +251,7 @@ The application needs environment variables to run. These are configuration valu
 
    **Important Notes:**
 
-   - For **local development**, you can use placeholder values for Cloudinary and Paystack if you're not testing those features
+   - For **local development**, you can use placeholder values for Cloudinary if you're not testing uploads, and leave the Bachs lines out if you're not testing salary payments. Only ever use a `sk_sandbox_` Bachs key locally
    - The `DATABASE_URL` should point to your local MongoDB: `mongodb://localhost:27017/cmho`
    - If using MongoDB Atlas, replace `DATABASE_URL` with your Atlas connection string
 

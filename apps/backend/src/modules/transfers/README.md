@@ -1,393 +1,132 @@
 # Transfers Module
 
-This module handles single and bulk transfers using Paystack's Transfer API and stores transaction records in the database.
+Pays staff salaries by bank transfer through [Bachs](https://docs.bachs.io) Connect.
 
-## Prerequisites
+## How the money moves
 
-1. **Paystack Account**: You need a Paystack account with transfer capabilities enabled
-2. **Environment Variables**: Set your `PAYSTACK_SECRET_KEY` in your environment variables
-3. **Account Balance**: Ensure you have sufficient balance in your Paystack account
+The Bachs account belongs to the platform that runs payroll. Each employee is a Bachs
+connected account that can only receive money.
+
+1. The platform balance is funded by bank transfer into its naira virtual account.
+2. **Transfer**: the salary moves from the platform balance to the employee's Bachs balance.
+   This is instant and free.
+3. **Payout**: the salary moves from the employee's Bachs balance to their bank account.
+   Bachs charges ₦50 per payout, taken from the platform balance.
+4. Bachs reports the result later with a `payout.paid` or `payout.failed` webhook
+   (see the [webhooks module](../webhooks/README.md)).
+
+Amounts are whole kobo inside the app and decimal naira strings (`"50000.00"`) at Bachs.
+`utils/money.ts` converts between them.
+
+## Setup
+
+| Variable               | Purpose                                                              |
+| ---------------------- | -------------------------------------------------------------------- |
+| `BACHS_API_KEY`        | `sk_sandbox_…` talks to the sandbox, `sk_live_…` moves real money.   |
+| `BACHS_WEBHOOK_SECRET` | Signing secret of the webhook endpoint that points at this API.      |
+
+Both are optional at start-up: without `BACHS_API_KEY` the rest of the app runs and the
+payroll endpoints answer `503`.
+
+Sandbox and live are separate worlds at Bachs. An employee's ids are stored per key mode
+(`employee.bachs_accounts.sandbox` and `.live`), every pay run and payment records the mode
+it was made in, and a payment is never touched while the other mode's key is active.
+
+## Employees
+
+An employee needs an **email** (their own, not the platform's) and **bank details** to be
+paid. When both are saved, the app creates their Bachs account and adds the bank as a payout
+destination. When the bank changes, a new destination is added. Anything missing is created
+when the employee is next paid.
 
 ## Endpoints
 
-### 1. Single Transfer
+All of these need an admin session.
 
-**POST** `/api/v1/transfers/single`
+### Start a pay run
 
-Initiates a single transfer to a recipient and stores the transaction in the database.
+**POST** `/api/v1/transfers/single` pays one employee and waits until Bachs has accepted the
+payout.
 
-#### Request Body
-
-```json
-{
-  "amount": 5000,
-  "recipient": {
-    "name": "John Doe",
-    "account_number": "0123456789",
-    "bank_code": "044"
-  },
-  "reason": "Salary payment",
-  "reference": "SAL_001_2024"
-}
-```
-
-#### Response
+**POST** `/api/v1/transfers/multiple` opens a run for up to 100 employees and returns at once.
+The payments are then sent one at a time, paced to stay inside Bachs' rate limit.
 
 ```json
 {
-  "success": true,
-  "message": "Transfer initiated successfully",
-  "data": {
-    "transfer": {
-      "amount": 500000,
-      "reference": "SAL_001_2024",
-      "status": "pending",
-      "transfer_code": "TRF_xxx"
-    },
-    "transaction": {
-      "_id": "64f...",
-      "amount": 5000,
-      "reference": "SAL_001_2024",
-      "status": "pending",
-      "type": "single",
-      "recipient": {
-        "name": "John Doe",
-        "account_number": "0123456789",
-        "bank_code": "044"
-      }
-    }
-  }
+  "employeeIds": ["64f…", "64f…"],
+  "payRunKey": "0b0f6f0e-1d0e-4f0b-9a55-6f6c2f3f8a10"
 }
 ```
 
-### 2. Bulk Transfers
-
-**POST** `/api/v1/transfers/bulk`
-
-Initiates multiple transfers in a single batch and stores all transactions in the database.
-
-#### Request Body
-
-```json
-{
-  "transfers": [
-    {
-      "amount": 5000,
-      "recipient": {
-        "name": "John Doe",
-        "account_number": "0123456789",
-        "bank_code": "044"
-      },
-      "reason": "Salary payment"
-    },
-    {
-      "amount": 7500,
-      "recipient": {
-        "name": "Jane Smith",
-        "account_number": "9876543210",
-        "bank_code": "058"
-      },
-      "reason": "Bonus payment"
-    }
-  ]
-}
-```
-
-#### Response
-
-```json
-{
-  "success": true,
-  "message": "Bulk transfers initiated successfully",
-  "data": {
-    "bulkTransfer": {
-      "batch_code": "BCH_xxx",
-      "status": "pending",
-      "total_amount": 1250000
-    },
-    "transactions": [
-      {
-        "_id": "64f...",
-        "amount": 5000,
-        "status": "pending",
-        "type": "bulk",
-        "batch_code": "BCH_xxx"
-      }
-    ]
-  }
-}
-```
-
-### 3. Get Transactions (Database)
-
-**GET** `/api/v1/transactions`
-
-Retrieves transactions from the database with filtering, sorting, and pagination.
-
-#### Query Parameters
-
-- `page` (optional): Page number (default: 1)
-- `limit` (optional): Number of items per page (default: 50, max: 100)
-- `sort` (optional): Sort order - 'asc' or 'desc' (default: 'desc')
-- `status` (optional): Filter by status - 'pending', 'success', 'failed', 'reversed'
-- `type` (optional): Filter by type - 'single' or 'bulk'
-- `startDate` (optional): Filter transactions from this date (ISO format)
-- `endDate` (optional): Filter transactions until this date (ISO format)
-
-#### Example Request
-
-```
-GET /api/v1/transactions?page=1&limit=20&sort=desc&status=success&type=single&startDate=2024-01-01&endDate=2024-12-31
-```
-
-#### Response
-
-```json
-{
-  "success": true,
-  "message": "Transactions retrieved successfully",
-  "data": {
-    "data": [
-      {
-        "_id": "64f...",
-        "amount": 5000,
-        "amount_in_kobo": 500000,
-        "reference": "SAL_001_2024",
-        "status": "success",
-        "type": "single",
-        "recipient": {
-          "name": "John Doe",
-          "account_number": "0123456789",
-          "bank_code": "044",
-          "bank_name": "Access Bank"
-        },
-        "transfer_code": "TRF_xxx",
-        "initiated_at": "2024-01-15T10:30:00Z",
-        "completed_at": "2024-01-15T10:35:00Z"
-      }
-    ],
-    "meta": {
-      "total": 150,
-      "page": 1,
-      "limit": 20,
-      "totalPages": 8,
-      "hasNextPage": true,
-      "hasPrevPage": false
-    }
-  }
-}
-```
-
-### 4. Get Transaction by Reference (Database)
-
-**GET** `/api/v1/transactions/:reference`
-
-Retrieves a specific transaction from the database by reference.
-
-#### Response
-
-```json
-{
-  "success": true,
-  "message": "Transaction details retrieved successfully",
-  "data": {
-    "_id": "64f...",
-    "amount": 5000,
-    "reference": "SAL_001_2024",
-    "status": "success",
-    "type": "single",
-    "recipient": {
-      "name": "John Doe",
-      "account_number": "0123456789",
-      "bank_code": "044"
-    },
-    "transfer_code": "TRF_xxx",
-    "paystack_response": {
-      /* Full Paystack response */
-    }
-  }
-}
-```
-
-### 5. Get Transaction Statistics
-
-**GET** `/api/v1/transactions/stats`
-
-Retrieves transaction statistics from the database.
-
-#### Response
-
-```json
-{
-  "success": true,
-  "message": "Transaction statistics retrieved successfully",
-  "data": {
-    "totalTransactions": 1250,
-    "totalAmount": 15750000,
-    "successfulTransactions": 1200,
-    "failedTransactions": 30,
-    "pendingTransactions": 20,
-    "totalAmountByStatus": {
-      "success": 15000000,
-      "failed": 500000,
-      "pending": 250000
-    }
-  }
-}
-```
-
-### 6. Get Transfer Details (Paystack)
-
-**GET** `/api/v1/transfers/paystack/:reference`
-
-Retrieves details of a specific transfer from Paystack by reference.
-
-#### Response
-
-```json
-{
-  "success": true,
-  "message": "Transfer details retrieved successfully",
-  "data": {
-    "amount": 500000,
-    "reference": "SAL_001_2024",
-    "status": "success",
-    "transfer_code": "TRF_xxx"
-  }
-}
-```
-
-### 7. List Transfers (Paystack)
-
-**GET** `/api/v1/transfers/paystack?page=1&perPage=50`
-
-Lists all transfers from Paystack with pagination.
-
-#### Query Parameters
-
-- `page` (optional): Page number (default: 1)
-- `perPage` (optional): Number of items per page (default: 50, max: 100)
-
-#### Response
-
-```json
-{
-  "success": true,
-  "message": "Transfers retrieved successfully",
-  "data": {
-    "data": [
-      {
-        "amount": 500000,
-        "reference": "SAL_001_2024",
-        "status": "success"
-      }
-    ],
-    "meta": {
-      "total": 100,
-      "page": 1,
-      "perPage": 50,
-      "pageCount": 2
-    }
-  }
-}
-```
-
-### 8. Get Account Balance
-
-**GET** `/api/v1/transfers/account/balance`
-
-Retrieves the current account balance from Paystack.
-
-#### Response
-
-```json
-{
-  "success": true,
-  "message": "Account balance retrieved successfully",
-  "data": [
-    {
-      "currency": "NGN",
-      "balance": 1000000
-    }
-  ]
-}
-```
-
-## Database Storage
-
-All transfers are automatically stored in the database with the following information:
-
-- **Transaction Details**: Amount, recipient info, reference, reason
-- **Paystack Data**: Transfer codes, recipient codes, full API responses
-- **Status Tracking**: Real-time status updates (pending → success/failed)
-- **Audit Trail**: Who initiated the transfer and when
-- **Batch Information**: For bulk transfers, all transactions share a batch code
-
-## Validation Rules
-
-### Transfer Amount
-
-- Minimum: ₦100
-- Maximum: ₦10,000,000
-
-### Account Number
-
-- Must be exactly 10 digits
-- Only numeric characters allowed
-
-### Bank Code
-
-- Must be exactly 3 digits
-- Use `/api/v1/banks/list` to get valid bank codes
-
-### Bulk Transfers
-
-- Maximum 100 transfers per batch
-- Each transfer follows the same validation rules as single transfers
-
-### Query Parameters
-
-- `page`: Must be a positive integer
-- `limit`: Must be between 1 and 100
-- `sort`: Must be either 'asc' or 'desc'
-- `status`: Must be one of 'pending', 'success', 'failed', 'reversed'
-- `type`: Must be either 'single' or 'bulk'
-- `startDate`/`endDate`: Must be valid ISO date strings
-
-## Error Handling
-
-Common error responses:
-
-```json
-{
-  "success": false,
-  "message": "Insufficient balance to complete transfer"
-}
-```
-
-```json
-{
-  "success": false,
-  "message": "Transfer 1: Account number must be exactly 10 digits"
-}
-```
-
-```json
-{
-  "success": false,
-  "message": "Invalid status filter"
-}
-```
-
-## Authentication
-
-All endpoints require authentication. Include the authentication token in your request headers or cookies as configured in your authentication middleware.
-
-## Notes
-
-1. **Amounts**: All amounts are in Naira (₦). The system automatically converts to kobo for Paystack API calls.
-2. **References**: If not provided, a unique reference will be automatically generated.
-3. **Status**: Transfers may have statuses like `pending`, `success`, `failed`, etc.
-4. **Database vs Paystack**: Use `/transactions` endpoints for database queries (faster, more filtering options) and `/transfers/paystack` for real-time Paystack data.
-5. **Testing**: Use Paystack's test keys for development and testing.
-6. **Performance**: Database queries are indexed for optimal performance on common search patterns.
+`payRunKey` is required. The client makes one up per pay run (8 to 64 letters, numbers,
+hyphens or underscores). Sending the same request again with the same key returns the run
+that already exists and never pays twice.
+
+A run is refused before any money moves when:
+
+- an employee has no bank details or no email,
+- a salary is under ₦100 or over ₦10,000,000,
+- an employee still has an unfinished payment (pending, or failed with the money held),
+- the available naira balance is less than the salaries plus ₦50 per employee.
+
+### Read results
+
+**GET** `/api/v1/transfers` lists pay runs. **GET** `/api/v1/transfers/:transferId` returns one
+run with its payments. **GET** `/api/v1/transactions` lists payments.
+
+Each payment has a `status` and a `fundsLocation`:
+
+| `status`   | `fundsLocation`    | Meaning                                                        |
+| ---------- | ------------------ | -------------------------------------------------------------- |
+| `pending`  | `platform`         | Queued, nothing sent yet.                                      |
+| `pending`  | `employee_balance` | Transferred, payout not created yet.                           |
+| `pending`  | `in_transit`       | Payout is with the bank.                                       |
+| `success`  | `bank`             | The salary reached the employee's bank.                        |
+| `failed`   | `platform`         | Refused before any money moved. Just pay again.                |
+| `failed`   | `employee_balance` | The payout failed. The salary sits in the employee's Bachs balance. |
+| `reversed` | `platform`         | A failed salary that was returned to the platform balance.     |
+
+### Check pending payments
+
+**POST** `/api/v1/transfers/reconcile` asks Bachs for the result of every pending payment.
+The same check runs every five minutes, so a missed webhook or a restart in the middle of a
+run is picked up without anyone doing anything.
+
+### Recover a failed salary
+
+When a payout fails, Bachs puts the money back in the **employee's** Bachs balance, not the
+platform's. Two ways out:
+
+**POST** `/api/v1/transactions/:id/retry-payout` pays it out again to the employee's current
+bank details. Correct the bank first if that was the problem.
+
+**POST** `/api/v1/transactions/:id/return-funds` moves it back to the platform balance and
+marks the payment `reversed`.
+
+## Never paying twice
+
+- A pay run is unique per `payRunKey`, and a payment is unique per run and employee.
+- Every payment's references come from its own id: `cmho-<id>` groups the transfer, and
+  `cmho-<id>-p<attempt>` is both the payout reference and its idempotency key. Bachs refuses
+  a payout reference that was already used.
+- Before each step the payment records that it is about to try. If the answer never arrives
+  (timeout, crash, 5xx), the payment stays pending and the next pass first asks Bachs whether
+  the transfer or payout exists, and only sends it if it does not.
+- A payment is locked while it is being worked on, so the status check, a repeated request and
+  a retry cannot process it at the same time.
+
+## Files
+
+| File                         | Purpose                                                        |
+| ---------------------------- | -------------------------------------------------------------- |
+| `lib/bachs.ts`               | Bachs HTTP client: accounts, destinations, transfers, payouts. |
+| `payroll.service.ts`         | Pay runs, settling a payment, retry, return, status check.     |
+| `payroll.startup.ts`         | Renames old Paystack fields and schedules the status check.    |
+| `transfers.controller.ts`    | HTTP handlers.                                                 |
+| `../employees/employee-payout-account.service.ts` | Creates Bachs accounts and destinations. |
+
+## Sandbox test data
+
+Bank `033` with account `0000000000`, and bank `058` with account `0000000001`, resolve and
+pay out successfully. Bank `998` with account `0001112224` cannot be looked up (send an
+`account_name` with it) and makes the payout fail.
