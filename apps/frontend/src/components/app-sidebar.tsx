@@ -68,7 +68,7 @@ export const navigationConfig = {
       title: "Payments",
       url: "/admin/payments",
       icon: ArrowRightLeft,
-      breadcrumbs: [{ label: "Payment History", url: "/admin/payments" }],
+      breadcrumbs: [{ label: "Payments", url: "/admin/payments" }],
     },
     {
       title: "Admins",
@@ -180,8 +180,15 @@ export const navigationConfig = {
     {
       pattern: /^\/admin\/payments\/[^/]+$/,
       breadcrumbs: [
-        { label: "Payment History", url: "/admin/payments" },
-        { label: "Transfer Details", url: null }, // null means current page, not clickable
+        { label: "Payments", url: "/admin/payments" },
+        { label: "Payment details", url: null }, // null means current page, not clickable
+      ],
+    },
+    {
+      pattern: /^\/admin\/pay$/,
+      breadcrumbs: [
+        { label: "Salaries", url: "/admin" },
+        { label: "Pay salaries", url: null },
       ],
     },
   ],

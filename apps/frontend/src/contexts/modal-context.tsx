@@ -1,13 +1,13 @@
 // modal context
 import { IEmployee, IAdmin } from "@/types";
-import { IConfirmationDialog, IAddEmployeeRequest } from "@/types";
+import { IConfirmationDialog } from "@/types";
 import { InventoryItem } from "@/types/inventory";
 import { createContext, useState, useContext, ReactNode, useMemo } from "react";
 
 // Types for specific modal data
 type SignUpModalData = undefined;
-type AddEmployeeModalData = IAddEmployeeRequest | undefined;
-type UpdateEmployeeModalData = IEmployee;
+// No employee: a new one is added. With one: that employee is edited.
+type EmployeeFormModalData = { employee?: IEmployee } | undefined;
 type ConfirmationDialogData = IConfirmationDialog;
 type FailedUploadsModalData = {
   failedFiles: Array<{ file: File; preview: string }>;
@@ -27,9 +27,8 @@ type AIPreviewModalData = {
 
 export type ModalDataMap = {
   "sign-up": SignUpModalData;
-  "employee-form": AddEmployeeModalData;
+  "employee-form": EmployeeFormModalData;
   "confirmation-dialog": ConfirmationDialogData;
-  "update-employee": UpdateEmployeeModalData;
   "failed-uploads": FailedUploadsModalData;
   "edit-admin": EditAdminModalData;
   "add-inventory": AddInventoryModalData;

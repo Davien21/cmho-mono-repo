@@ -18,6 +18,8 @@ export type IConfirmationDialogType = "danger" | "warning" | "info";
 export interface IConfirmationDialog {
   title: string;
   message: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
   onConfirm: () => void;
   onCancel?: () => void;
   type?: IConfirmationDialogType;
@@ -49,10 +51,12 @@ export interface IEmployee {
 
 export interface IAddEmployeeRequest {
   name: string;
-  email?: string;
+  email?: string | null;
   salary: number;
   position: string;
-  bank?: Omit<IUserBank, "account_name" | "bank_id">;
+  bank?: Omit<IUserBank, "account_name" | "bank_id"> & {
+    account_name?: string;
+  };
 }
 
 export interface IUpdateEmployeeRequest extends IAddEmployeeRequest {
@@ -71,6 +75,26 @@ export interface IDashboardStats {
   accountBalance: number;
   pendingBalance?: number;
   payoutMode?: "sandbox" | "live";
+  payoutFee?: number;
+  minSalary?: number;
+  maxSalary?: number;
+}
+
+export interface IFundingAccount {
+  accountNumber: string;
+  accountName: string;
+  bankName: string;
+}
+
+export interface IVerifiedBankAccount {
+  account_number: string;
+  account_name: string;
+}
+
+export interface IVerifyBankAccountRequest {
+  bank_code: string;
+  account_number: string;
+  account_name?: string;
 }
 
 export interface RTKQueryAPIError {
@@ -118,10 +142,28 @@ export interface ITransaction {
   providerMeta?: {
     failureReason?: string | null;
     payoutAttempt?: number;
+    completedAt?: string | null;
+    sessionId?: string;
   };
   __v: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface IPaymentMonth {
+  month: string;
+  paidKobo: number;
+  paidCount: number;
+  pendingCount: number;
+  failedCount: number;
+  returnedCount: number;
+}
+
+export interface IReconcileSummary {
+  checked: number;
+  success: number;
+  failed: number;
+  pending: number;
 }
 
 export interface ITransferDetails extends ITransfer {

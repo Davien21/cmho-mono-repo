@@ -72,7 +72,7 @@ export function NavMain({ items }: { items: Item[] }) {
           const isStockItem = item.url === "/inventory/stock";
 
           const isActive = isSalaryRoot
-            ? location.pathname === "/admin"
+            ? ["/admin", "/admin/pay"].includes(location.pathname)
             : isStockItem
             ? location.pathname.startsWith("/inventory/stock")
             : isInventoryHome

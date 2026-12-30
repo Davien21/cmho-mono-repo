@@ -32,7 +32,12 @@ export const employeeApi = baseApi.injectEndpoints({
         method: "PUT",
         body,
       }),
-      invalidatesTags: [TagTypes.EMPLOYEE, TagTypes.DASHBOARD_STATS],
+      // Payment lists carry the employee's bank details, so they are re-read too.
+      invalidatesTags: [
+        TagTypes.EMPLOYEE,
+        TagTypes.DASHBOARD_STATS,
+        TagTypes.TRANSFER,
+      ],
     }),
     getEmployees: builder.query<IAPIResponse<IEmployee[]>, IGetEmployeesParams>(
       {

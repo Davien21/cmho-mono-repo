@@ -1,6 +1,5 @@
-import { AddEmployeeModal } from "@/components/modals/AddEmployeeModal";
+import { EmployeeFormDialog } from "@/features/payroll/components/EmployeeFormDialog";
 import ConfirmationDialog from "@/components/modals/ConfirmationDialog";
-import { UpdateEmployeeModal } from "@/components/modals/UpdateEmployeeModal";
 import FailedUploadsModal from "@/components/modals/FailedUploadsModal";
 import { AddAdminModal } from "@/components/modals/AddAdminModal";
 import { EditAdminModal } from "@/components/modals/EditAdminModal";
@@ -13,9 +12,8 @@ import { AIPreviewModal } from "@/components/modals/AIPreviewModal";
 export const Modals = () => {
   return (
     <>
-      <AddEmployeeModal />
+      <EmployeeFormDialog />
       <ConfirmationDialog />
-      <UpdateEmployeeModal />
       <FailedUploadsModal />
       <AddAdminModal />
       <EditAdminModal />

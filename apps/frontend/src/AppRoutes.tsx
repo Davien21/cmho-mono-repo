@@ -7,6 +7,7 @@ import AdminsPage from "@/pages/modules/salary-manager/AdminsPage";
 import LoginPage from "@/pages/LoginPage";
 import PaymentHistoryPage from "@/pages/modules/salary-manager/PaymentHistoryPage";
 import TransferDetailsPage from "@/pages/modules/salary-manager/TransferDetailsPage";
+import PayPage from "@/pages/modules/salary-manager/PayPage";
 import AppSelectionPage from "@/pages/AppSelectionPage";
 import InventoryHomePage from "@/pages/modules/inventory-manager/InventoryHomePage";
 import InventoryPage from "@/pages/modules/inventory-manager/InventoryPage";
@@ -35,6 +36,7 @@ export const AppRoutes = () => {
       <Route path="/login" element={<LoginPage />} />
       <Route path="/locked" element={<LockedScreenPage />} />
       <Route path="/admin" element={<DashboardPage />} />
+      <Route path="/admin/pay" element={<PayPage />} />
       <Route path="/admin/employees" element={<EmployeesPage />} />
       <Route path="/admin/payments" element={<PaymentHistoryPage />} />
       <Route path="/admin/payments/:id" element={<TransferDetailsPage />} />

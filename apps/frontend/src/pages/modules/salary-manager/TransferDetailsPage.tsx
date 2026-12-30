@@ -1,152 +1,237 @@
-import { useParams } from "react-router-dom";
-import { User, DollarSign, Calendar, Hash } from "lucide-react";
-import { useGetTransferDetailsQuery } from "@/store/transfers-slice";
-import { formatDate, formatKobo } from "@/lib/utils";
+import { Link, useParams } from "react-router-dom";
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Loader2,
+  SearchX,
+  XCircle,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import Layout from "@/components/Layout";
-import PaymentsTable, {
-  PaymentsTableSkeleton,
-} from "@/components/tables/PaymentsTable";
+import { cn, formatKobo } from "@/lib/utils";
+import { useGetTransferDetailsQuery } from "@/store/transfers-slice";
+import { ITransaction } from "@/types";
+import { PayrollPage } from "@/features/payroll/components/PayrollPage";
+import { PaymentRow } from "@/features/payroll/components/PaymentRow";
+import {
+  EmptyState,
+  PageHeader,
+  Panel,
+} from "@/features/payroll/components/ui";
+import {
+  countPeople,
+  describePayment,
+  formatDay,
+  formatDayTime,
+} from "@/features/payroll/payroll";
 
-const TransferDetailsPage = () => {
+type Group = "paid" | "moving" | "failed" | "other";
+
+const groupOf = (payment: ITransaction): Group => {
+  const status = describePayment(payment);
+  if (status.isMoving) return "moving";
+  if (status.needsAction) return "failed";
+  if (status.tone === "green") return "paid";
+  return "other";
+};
+
+// Failed first, so nothing that needs a decision sits below the fold.
+const groupOrder: Group[] = ["failed", "moving", "paid", "other"];
+
+const sumKobo = (payments: ITransaction[]) =>
+  payments.reduce((sum, payment) => sum + payment.amountInKobo, 0);
+
+/** One payment of salaries, updating by itself while the money is moving. */
+export default function TransferDetailsPage() {
   const { id } = useParams<{ id: string }>();
+  const { data, isLoading, isError } = useGetTransferDetailsQuery(id!);
+  const transfer = data?.data;
 
-  const {
-    data: transferDetailsResponse,
-    isLoading: isLoadingTransfer,
-    error: transferError,
-  } = useGetTransferDetailsQuery(id!);
+  const backLink = (
+    <Link
+      to="/admin/payments"
+      className="-mb-2 flex w-fit items-center gap-1.5 text-sm font-medium text-gray-600 hover:text-gray-900"
+    >
+      <ArrowLeft className="h-4 w-4" />
+      All payments
+    </Link>
+  );
 
-  const transferDetails = transferDetailsResponse?.data;
-
-  if (isLoadingTransfer) {
-    return <TransferDetailsSkeleton />;
-  }
-
-  if (transferError || !transferDetails) {
+  if (isLoading) {
     return (
-      <Layout>
-        <div className="space-y-6">
-          <div className="bg-white rounded-lg shadow-sm border p-8 text-center">
-            <div className="text-red-400 mb-4">
-              <Hash className="w-12 h-12 mx-auto" />
-            </div>
-            <h3 className="text-lg font-medium text-gray-900 mb-2">
-              Transfer Not Found
-            </h3>
-            <p className="text-gray-600">
-              The transfer you're looking for doesn't exist or has been removed.
-            </p>
-          </div>
-        </div>
-      </Layout>
+      <PayrollPage>
+        {backLink}
+        <Skeleton className="h-9 w-64 max-w-full" />
+        <Panel className="space-y-4 p-6">
+          <Skeleton className="h-7 w-2/3" />
+          <Skeleton className="h-3 w-full rounded-full" />
+          <Skeleton className="h-16 w-full rounded-xl" />
+        </Panel>
+        <Panel className="space-y-4 p-6">
+          {Array.from({ length: 3 }).map((_, index) => (
+            <Skeleton key={index} className="h-14 w-full rounded-lg" />
+          ))}
+        </Panel>
+      </PayrollPage>
     );
   }
 
+  if (isError || !transfer) {
+    return (
+      <PayrollPage>
+        {backLink}
+        <EmptyState
+          icon={SearchX}
+          title="We could not find this payment"
+          action={
+            <Button asChild variant="outline" className="h-10 bg-white">
+              <Link to="/admin/payments">See all payments</Link>
+            </Button>
+          }
+        >
+          It may have been opened from an old link.
+        </EmptyState>
+      </PayrollPage>
+    );
+  }
+
+  const payments = transfer.transactions;
+  const byGroup = (group: Group) =>
+    payments.filter((payment) => groupOf(payment) === group);
+  const paid = byGroup("paid");
+  const moving = byGroup("moving");
+  const failed = byGroup("failed");
+  const other = byGroup("other");
+  const settled = payments.length - moving.length;
+
+  const ordered = groupOrder.flatMap(byGroup);
+
+  const headline = () => {
+    if (moving.length > 0) {
+      return {
+        icon: <Loader2 className="h-6 w-6 animate-spin text-blue-600" />,
+        title:
+          payments.length === 1
+            ? `Paying ${payments[0].employee?.name ?? "1 employee"}`
+            : `Paying ${countPeople(payments.length)}`,
+        detail:
+          payments.length === 1
+            ? "This updates by itself when the bank answers. You can leave this page."
+            : `${settled} of ${payments.length} done. You can leave this page; the payments carry on.`,
+      };
+    }
+    if (failed.length > 0) {
+      return {
+        icon: <XCircle className="h-6 w-6 text-red-600" />,
+        title:
+          failed.length === 1
+            ? "1 payment failed and needs your attention"
+            : `${failed.length} payments failed and need your attention`,
+        detail:
+          paid.length > 0
+            ? `${countPeople(paid.length)} paid. Choose what to do with the failed payment below.`
+            : "Choose what to do with each failed payment below.",
+      };
+    }
+    if (paid.length === payments.length) {
+      return {
+        icon: <CheckCircle2 className="h-6 w-6 text-emerald-600" />,
+        title:
+          payments.length === 1
+            ? `${paid[0].employee?.name ?? "The employee"} has been paid`
+            : `All ${payments.length} employees have been paid`,
+        detail: `${formatKobo(sumKobo(paid))} reached their bank accounts.`,
+      };
+    }
+    return {
+      icon: <CheckCircle2 className="h-6 w-6 text-gray-500" />,
+      title: "This payment is finished",
+      detail: `${countPeople(paid.length)} paid, ${other.length} not paid.`,
+    };
+  };
+
+  const { icon, title, detail } = headline();
+  const share = (count: number) => `${(count / payments.length) * 100}%`;
+
   return (
-    <Layout>
-      <div className="space-y-6">
-        {/* Transfer Overview */}
-        <div className="bg-white rounded-lg shadow-sm border p-6">
-          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6">
-            <div>
-              <h1 className="text-2xl font-bold text-gray-900">
-                Payment Details
-              </h1>
-            </div>
-          </div>
+    <PayrollPage>
+      {backLink}
+      <PageHeader
+        title={`Payment on ${formatDay(transfer.createdAt)}`}
+        subtitle={`Started ${formatDayTime(transfer.createdAt)} · ${countPeople(payments.length)}`}
+      />
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
-            <div className="flex items-center gap-3">
-              <div className="bg-green-100 p-3 rounded-lg">
-                <DollarSign className="w-6 h-6 text-green-600" />
-              </div>
-              <div>
-                <p className="text-sm text-gray-600">Total Amount</p>
-                <p className="text-xl font-bold text-gray-900">
-                  {formatKobo(transferDetails.amountInKobo)}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-3">
-              <div className="bg-blue-100 p-3 rounded-lg">
-                <User className="w-6 h-6 text-blue-600" />
-              </div>
-              <div>
-                <p className="text-sm text-gray-600">Employees Paid</p>
-                <p className="text-xl font-bold text-gray-900">
-                  {transferDetails.transactions.length}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-3">
-              <div className="bg-purple-100 p-3 rounded-lg">
-                <Calendar className="w-6 h-6 text-purple-600" />
-              </div>
-              <div>
-                <p className="text-sm text-gray-600">Date Created</p>
-                <p className="text-xl font-bold text-gray-900">
-                  {formatDate(transferDetails.createdAt)}
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Transactions Breakdown */}
-        <div className="bg-white rounded-lg shadow-sm border overflow-hidden">
-          <div className="p-6 border-b">
-            <h2 className="text-lg font-semibold text-gray-900">
-              Payment Breakdown
-            </h2>
-            <p className="text-gray-600">
-              Individual salary payments within this transfer
-            </p>
-          </div>
-
-          <PaymentsTable transactions={transferDetails.transactions} />
-        </div>
-      </div>
-    </Layout>
-  );
-};
-
-const TransferDetailsSkeleton = () => (
-  <Layout>
-    <div className="space-y-6">
-      <div className="bg-white rounded-lg shadow-sm border p-6">
-        <div className="flex justify-between items-start mb-6">
+      <Panel className="p-6">
+        <div className="flex items-start gap-4" aria-live="polite">
+          <span className="mt-0.5 shrink-0">{icon}</span>
           <div>
-            <Skeleton className="h-8 w-48 mb-2" />
-            <Skeleton className="h-4 w-64" />
+            <h2 className="text-xl font-semibold leading-snug text-gray-900">
+              {title}
+            </h2>
+            <p className="mt-1 text-sm text-gray-600">{detail}</p>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
-          {[...Array(3)].map((_, i) => (
-            <div key={i} className="flex items-center gap-3">
-              <Skeleton className="h-12 w-12 rounded-lg" />
-              <div className="space-y-2">
-                <Skeleton className="h-4 w-20" />
-                <Skeleton className="h-6 w-24" />
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div className="bg-white rounded-lg shadow-sm border overflow-hidden">
-        <div className="p-6 border-b">
-          <Skeleton className="h-6 w-48 mb-2" />
-          <Skeleton className="h-4 w-64" />
+        <div className="mt-5 flex h-2.5 overflow-hidden rounded-full bg-gray-100">
+          <span
+            className="bg-emerald-500 transition-all duration-500"
+            style={{ width: share(paid.length) }}
+          />
+          <span
+            className="bg-red-500 transition-all duration-500"
+            style={{ width: share(failed.length) }}
+          />
+          <span
+            className="bg-gray-400 transition-all duration-500"
+            style={{ width: share(other.length) }}
+          />
         </div>
 
-        <PaymentsTableSkeleton />
-      </div>
-    </div>
-  </Layout>
+        <dl className="mt-5 grid grid-cols-3 gap-x-4 gap-y-4 sm:grid-cols-4 sm:gap-x-6">
+          <Tally label="Paid" count={paid.length} tone="text-emerald-700">
+            {formatKobo(sumKobo(paid))}
+          </Tally>
+          <Tally label="On the way" count={moving.length} tone="text-blue-700">
+            {formatKobo(sumKobo(moving))}
+          </Tally>
+          <Tally label="Failed" count={failed.length} tone="text-red-700">
+            {formatKobo(sumKobo(failed))}
+          </Tally>
+          {other.length > 0 && (
+            <Tally label="Not paid" count={other.length} tone="text-gray-700">
+              {formatKobo(sumKobo(other))}
+            </Tally>
+          )}
+        </dl>
+      </Panel>
+
+      <Panel className="divide-y overflow-hidden">
+        {ordered.map((payment) => (
+          <PaymentRow key={payment._id} payment={payment} showRunLink={false} />
+        ))}
+      </Panel>
+    </PayrollPage>
+  );
+}
+
+const Tally = ({
+  label,
+  count,
+  tone,
+  children,
+}: {
+  label: string;
+  count: number;
+  tone: string;
+  children: React.ReactNode;
+}) => (
+  <div className={cn(count === 0 && "opacity-50")}>
+    <dt className="text-xs font-medium uppercase tracking-wide text-gray-500">
+      {label}
+    </dt>
+    <dd className={cn("mt-1 text-lg font-semibold tabular-nums", tone)}>
+      {count}
+    </dd>
+    <dd className="text-sm tabular-nums text-gray-600">{children}</dd>
+  </div>
 );
-
-export default TransferDetailsPage;

@@ -1,6 +1,5 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
-import * as yup from "yup";
 import { UnitLevel } from "@/types/inventory";
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -33,42 +32,14 @@ export function buildQueryString(params: Record<string, any>): string {
   return searchParams.toString();
 }
 
-export const formatNaira = (amount: number) => {
-  return `₦${amount.toLocaleString()}`;
-};
+// Whole naira show no decimals; anything with kobo always shows two.
+export const formatNaira = (amount: number) =>
+  `₦${amount.toLocaleString("en-NG", {
+    minimumFractionDigits: Number.isInteger(amount) ? 0 : 2,
+    maximumFractionDigits: 2,
+  })}`;
 
-export const formatKobo = (amount: number) => {
-  return `₦${(amount / 100).toLocaleString()}`;
-};
-
-export const getYupCurrencyValidator = (label: string) => {
-  return yup
-    .number()
-    .typeError(`${label} must be a number`)
-    .required(`${label} is required`)
-    .transform((value, originalValue) => {
-      if (typeof originalValue === "string")
-        return Number(originalValue.replace(/,/g, ""));
-      return value;
-    });
-};
-
-export const pluralize = (word: string, count: number) => {
-  let plural = `${word}s`;
-  if (word === "this") plural = "these";
-  if (word === "has") plural = "have";
-
-  return count === 1 ? word : plural;
-};
-
-export const pluralizePhrase = (phrase: string, count: number) => {
-  const words = phrase.split(" ");
-  const pluralizedWords = words.map((word) => {
-    if (word === "this") return "these";
-    return count === 1 ? word : `${word}s`;
-  });
-  return pluralizedWords.join(" ");
-};
+export const formatKobo = (amount: number) => formatNaira(amount / 100);
 
 // crypto.randomUUID only exists on https and localhost; the dev server is also opened by IP.
 export const createPayRunKey = (): string =>
@@ -84,16 +55,6 @@ export const getRTKQueryErrorMessage = (
   if (errorMessage) return errorMessage;
 
   return defaultMessage || null;
-};
-
-export const formatDate = (date: string | Date | null) => {
-  if (!date) return "Invalid date";
-
-  return new Date(date).toLocaleDateString("en-US", {
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-  });
 };
 
 export const duplicateArray = <T>(array: T[], times: number): T[] => {

@@ -1,6 +1,6 @@
 import { IAPIResponse } from "@/types";
 
-import { IDashboardStats } from "@/types";
+import { IDashboardStats, IFundingAccount } from "@/types";
 import { baseApi } from "@/store/api-slice";
 import { TagTypes } from "@/store/tags";
 
@@ -13,7 +13,17 @@ export const dashboardApi = baseApi.injectEndpoints({
       }),
       providesTags: [TagTypes.DASHBOARD_STATS],
     }),
+    getFundingAccount: builder.query<
+      IAPIResponse<IFundingAccount | null>,
+      void
+    >({
+      query: () => ({
+        url: "/dashboard/funding-account",
+        method: "GET",
+      }),
+    }),
   }),
 });
 
-export const { useGetDashboardStatsQuery } = dashboardApi;
+export const { useGetDashboardStatsQuery, useGetFundingAccountQuery } =
+  dashboardApi;

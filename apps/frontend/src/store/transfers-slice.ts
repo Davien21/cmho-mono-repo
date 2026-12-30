@@ -1,32 +1,16 @@
 import {
   IAPIResponse,
   ITransfer,
-  IGetTransfersParams,
-  ITransferResponse,
   ITransferDetails,
   IPayRunRequest,
+  IReconcileSummary,
 } from "@/types";
 
 import { baseApi } from "@/store/api-slice";
 import { TagTypes } from "./tags";
-import { buildQueryString } from "@/lib/utils";
 
 export const transferApi = baseApi.injectEndpoints({
   endpoints: (builder) => ({
-    getTransfers: builder.query<
-      IAPIResponse<ITransferResponse>,
-      IGetTransfersParams
-    >({
-      query: (params) => {
-        const queryString = buildQueryString(params);
-
-        return {
-          url: `/transfers?${queryString}`,
-          method: "GET",
-        };
-      },
-      providesTags: [TagTypes.TRANSFER],
-    }),
     getTransferDetails: builder.query<IAPIResponse<ITransferDetails>, string>({
       query: (transferId) => ({
         url: `/transfers/${transferId}`,
@@ -34,21 +18,19 @@ export const transferApi = baseApi.injectEndpoints({
       }),
       providesTags: [TagTypes.TRANSFER],
     }),
-    singlePayment: builder.mutation<IAPIResponse<any>, IPayRunRequest>({
-      query: (body) => {
-        return {
-          url: "/transfers/single",
-          method: "POST",
-          body,
-        };
-      },
-      invalidatesTags: [
-        TagTypes.EMPLOYEE,
-        TagTypes.DASHBOARD_STATS,
-        TagTypes.TRANSFER,
-      ],
+    checkPendingPayments: builder.mutation<
+      IAPIResponse<IReconcileSummary>,
+      void
+    >({
+      query: () => ({
+        url: "/transfers/reconcile",
+        method: "POST",
+      }),
     }),
-    multiplePayments: builder.mutation<IAPIResponse<any>, IPayRunRequest>({
+    multiplePayments: builder.mutation<
+      IAPIResponse<{ transfer: ITransfer; resumed: boolean }>,
+      IPayRunRequest
+    >({
       query: (body) => ({
         url: "/transfers/multiple",
         method: "POST",
@@ -64,8 +46,7 @@ export const transferApi = baseApi.injectEndpoints({
 });
 
 export const {
-  useGetTransfersQuery,
   useGetTransferDetailsQuery,
-  useSinglePaymentMutation,
+  useCheckPendingPaymentsMutation,
   useMultiplePaymentsMutation,
 } = transferApi;

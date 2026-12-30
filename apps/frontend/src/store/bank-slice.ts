@@ -1,7 +1,11 @@
-import { IAPIResponse } from "@/types";
-
+import {
+  IAPIResponse,
+  IBank,
+  IVerifiedBankAccount,
+  IVerifyBankAccountRequest,
+} from "@/types";
 import { baseApi } from "@/store/api-slice";
-import { IBank } from "@/types";
+
 export const bankApi = baseApi.injectEndpoints({
   endpoints: (builder) => ({
     getBanks: builder.query<IAPIResponse<IBank[]>, void>({
@@ -10,7 +14,17 @@ export const bankApi = baseApi.injectEndpoints({
         method: "GET",
       }),
     }),
+    verifyBankAccount: builder.mutation<
+      IAPIResponse<IVerifiedBankAccount>,
+      IVerifyBankAccountRequest
+    >({
+      query: (body) => ({
+        url: "/banks/verify",
+        method: "POST",
+        body,
+      }),
+    }),
   }),
 });
 
-export const { useGetBanksQuery } = bankApi;
+export const { useGetBanksQuery, useVerifyBankAccountMutation } = bankApi;
