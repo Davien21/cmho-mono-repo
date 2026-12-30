@@ -9,10 +9,10 @@ import {
 import { BachsMode } from "../../lib/bachs.types";
 
 // Payroll months follow the hospital's clock, not the server's.
-const PAYROLL_TIMEZONE = "Africa/Lagos";
+export const PAYROLL_TIMEZONE = "Africa/Lagos";
 const LAGOS_UTC_OFFSET_HOURS = 1;
 
-const monthRange = (month: string) => {
+export const monthRange = (month: string) => {
   const [year, monthNumber] = month.split("-").map(Number);
   const startOf = (y: number, m: number) =>
     new Date(Date.UTC(y, m, 1, -LAGOS_UTC_OFFSET_HOURS));

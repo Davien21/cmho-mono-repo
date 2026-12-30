@@ -48,6 +48,13 @@ const schema = z.object({
   PLATFORM_PASSWORD: z.string(),
   // Gemini AI Config
   GEMINI_API_KEY: z.string().optional(),
+  // Payroll chat on Telegram. Without a bot token the chat is off.
+  TELEGRAM_BOT_TOKEN: z.string().optional(),
+  TELEGRAM_WEBHOOK_SECRET: z.string().optional(),
+  // Telegram user ids allowed to use the payroll chat, separated by commas.
+  TELEGRAM_ALLOWED_USER_IDS: z.string().optional(),
+  PAYROLL_CHAT_MODEL: z.string().optional(),
+  ANTHROPIC_API_KEY: z.string().optional(),
   // Algolia Config
   ALGOLIA_APP_ID: z.string(),
   ALGOLIA_ADMIN_API_KEY: z.string(),
@@ -108,6 +115,13 @@ const common = {
   PLATFORM_PASSWORD: process.env.PLATFORM_PASSWORD,
   // Gemini AI Config
   GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+  TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN?.trim() || undefined,
+  TELEGRAM_WEBHOOK_SECRET:
+    process.env.TELEGRAM_WEBHOOK_SECRET?.trim() || undefined,
+  TELEGRAM_ALLOWED_USER_IDS:
+    process.env.TELEGRAM_ALLOWED_USER_IDS?.trim() || undefined,
+  PAYROLL_CHAT_MODEL: process.env.PAYROLL_CHAT_MODEL?.trim() || undefined,
+  ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY?.trim() || undefined,
   // Algolia Config
   ALGOLIA_APP_ID: process.env.ALGOLIA_APP_ID,
   ALGOLIA_ADMIN_API_KEY: process.env.ALGOLIA_ADMIN_API_KEY,

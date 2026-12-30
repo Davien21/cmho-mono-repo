@@ -1,0 +1,428 @@
+import bachsClient from "../../lib/bachs";
+import { env } from "../../config/env";
+import logger from "../../config/logger";
+import { Transaction } from "../transactions/transactions.model";
+import payrollService from "../transfers/payroll.service";
+import { IPayPlan, PayPlan, PayPlanStatus } from "./pay-plan.model";
+import payPlanService from "./pay-plan.service";
+import payrollChatAgent, { canRead, UserFile } from "./payroll-chat.agent";
+import { PayrollChat, PayrollChatState } from "./payroll-chat.model";
+import { ChatActions } from "./payroll-chat.tools";
+import { naira, people } from "./format";
+import {
+  planButtons,
+  progressOf,
+  renderPlan,
+  renderProgress,
+  renderResult,
+  resultButtons,
+} from "./plan-card";
+import telegramClient, {
+  TelegramMessage,
+  TelegramUpdate,
+} from "./telegram.client";
+
+// Long enough to join an album or a photo followed by a typed line into one request.
+const GATHER_MS = 1200;
+const TYPING_REFRESH_MS = 4000;
+const SLOW_NOTICE_MS = 10 * 60 * 1000;
+const QUIET_AFTER_RETURN_MS = 2 * 60 * 1000;
+
+const WELCOME = `Hello. I help you pay salaries.
+
+Send me a list of who to pay: a photo, a screenshot, a PDF or just typed names and amounts. Or say "pay everyone the same as last month".
+
+I will show you a plan first. Nothing is sent until you tap Pay.`;
+
+const allowedUserIds = () =>
+  new Set(
+    (env.TELEGRAM_ALLOWED_USER_IDS ?? "")
+      .split(",")
+      .map((id) => Number(id.trim()))
+      .filter((id) => Number.isSafeInteger(id) && id > 0)
+  );
+
+const messageOf = (error: unknown) =>
+  (error as { isOperational?: boolean }).isOperational
+    ? (error as Error).message
+    : "Something went wrong on my side. Nothing new was sent. Please try again.";
+
+class PayrollChatBot {
+  private queues = new Map<number, Promise<void>>();
+  private gathering = new Map<
+    number,
+    { messages: TelegramMessage[]; timer: NodeJS.Timeout }
+  >();
+  private lastReturnAt = 0;
+  private isWatching = false;
+
+  get hasAllowedUsers() {
+    return allowedUserIds().size > 0;
+  }
+
+  handleUpdate(update: TelegramUpdate) {
+    const button = update.callback_query;
+    if (button?.message) {
+      const chatId = button.message.chat.id;
+      this.enqueue(chatId, () =>
+        this.onButton(chatId, button.from.id, button.id, button.data ?? "", button.message!)
+      );
+      return;
+    }
+
+    if (update.message) this.onMessage(update.message);
+  }
+
+  // One thing at a time per chat, so two quick messages cannot draft two plans at once.
+  private enqueue(chatId: number, work: () => Promise<void>) {
+    const next = (this.queues.get(chatId) ?? Promise.resolve())
+      .then(work)
+      .catch((error) => logger.error(`Payroll chat ${chatId}: ${error}`));
+    this.queues.set(chatId, next);
+  }
+
+  private onMessage(message: TelegramMessage) {
+    const chatId = message.chat.id;
+    const userId = message.from?.id;
+    if (message.chat.type !== "private" || !userId) return;
+
+    if (!allowedUserIds().has(userId)) {
+      logger.info(`Payroll chat turned away Telegram user ${userId}`);
+      void telegramClient
+        .sendMessage(
+          chatId,
+          `This chat is private. To be let in, give this number to the person who manages it: ${userId}`
+        )
+        .catch(() => undefined);
+      return;
+    }
+
+    const pending = this.gathering.get(chatId);
+    if (pending) clearTimeout(pending.timer);
+    const messages = [...(pending?.messages ?? []), message];
+    const timer = setTimeout(() => {
+      this.gathering.delete(chatId);
+      this.enqueue(chatId, () => this.onRequest(chatId, userId, messages));
+    }, GATHER_MS);
+    this.gathering.set(chatId, { messages, timer });
+  }
+
+  private async onRequest(
+    chatId: number,
+    userId: number,
+    messages: TelegramMessage[]
+  ) {
+    const text = messages
+      .map((message) => message.text ?? message.caption ?? "")
+      .filter(Boolean)
+      .join("\n");
+
+    if (/^\/(start|new)\b/.test(text)) {
+      await payrollChatAgent.forget(chatId);
+      await PayrollChat.updateOne(
+        { chatId },
+        { $set: { userId, name: messages[0].from?.first_name } },
+        { upsert: true }
+      );
+      await telegramClient.sendMessage(chatId, WELCOME);
+      return;
+    }
+
+    const typing = setInterval(
+      () => void telegramClient.showTyping(chatId),
+      TYPING_REFRESH_MS
+    );
+    void telegramClient.showTyping(chatId);
+
+    try {
+      const files = await this.readFiles(messages);
+      const answer = await payrollChatAgent.reply(
+        { chatId, userId },
+        { text, files, userName: messages[0].from?.first_name },
+        this.actionsFor(chatId)
+      );
+      await telegramClient.sendMessage(chatId, answer);
+    } catch (error) {
+      logger.error(`Payroll chat request failed: ${error}`);
+      const isFileProblem = error instanceof UnreadableFile;
+      await telegramClient.sendMessage(
+        chatId,
+        isFileProblem
+          ? error.message
+          : "I could not work on that just now. Nothing was sent. Please try again."
+      );
+    } finally {
+      clearInterval(typing);
+    }
+  }
+
+  private async readFiles(messages: TelegramMessage[]): Promise<UserFile[]> {
+    const files: UserFile[] = [];
+
+    for (const message of messages) {
+      const photo = message.photo?.at(-1);
+      if (photo) {
+        files.push({ mimeType: "image/jpeg", data: await this.fetch(photo) });
+      }
+
+      const document = message.document;
+      if (!document) continue;
+      const mimeType = document.mime_type ?? "";
+      if (!canRead(mimeType)) {
+        throw new UnreadableFile(
+          "I can read photos, screenshots, PDFs and plain text. For a Word or Excel file, send a screenshot of it or save it as a PDF."
+        );
+      }
+      files.push({
+        mimeType,
+        data: await this.fetch(document),
+        name: document.file_name,
+      });
+    }
+
+    return files;
+  }
+
+  private async fetch(file: Parameters<typeof telegramClient.download>[0]) {
+    try {
+      return await telegramClient.download(file);
+    } catch (error) {
+      throw new UnreadableFile((error as Error).message);
+    }
+  }
+
+  private actionsFor(chatId: number): ChatActions {
+    return {
+      showPlan: async (plan, options = {}) => {
+        const totals = await payPlanService.totals(plan);
+        const isDraft = plan.status === PayPlanStatus.DRAFT;
+        const oldCards = [...(options.replacedCards ?? [])];
+        if (isDraft && plan.cardMessageId) oldCards.push(plan.cardMessageId);
+        for (const messageId of oldCards) {
+          await telegramClient.removeButtons(chatId, messageId).catch(() => undefined);
+        }
+
+        const texts = renderPlan(plan, totals, options);
+        for (const [index, text] of texts.entries()) {
+          const isLast = index === texts.length - 1;
+          const sent = await telegramClient.sendMessage(chatId, text, {
+            html: true,
+            buttons: isLast && isDraft ? planButtons(plan, totals) : undefined,
+          });
+          if (isLast && isDraft) {
+            await payPlanService.setCardMessage(plan._id, sent.message_id);
+          }
+        }
+
+        return totals;
+      },
+    };
+  }
+
+  private async onButton(
+    chatId: number,
+    userId: number,
+    callbackId: string,
+    data: string,
+    message: TelegramMessage
+  ) {
+    if (!allowedUserIds().has(userId)) {
+      await telegramClient.answerCallback(callbackId, "This chat is private.");
+      return;
+    }
+
+    const [action, id] = data.split(":");
+    await telegramClient.answerCallback(callbackId);
+
+    try {
+      if (action === "pay") await this.pay(chatId, id, message.message_id);
+      else if (action === "cancel") await this.cancel(chatId, id, message.message_id);
+      else if (action === "retry") await this.retry(chatId, id, message.message_id);
+      else if (action === "return") await this.returnMoney(chatId, id, message.message_id);
+    } catch (error) {
+      if (!(error as { isOperational?: boolean }).isOperational) {
+        logger.error(`Payroll chat button ${action} failed: ${error}`);
+      }
+      await telegramClient.sendMessage(chatId, messageOf(error));
+    }
+  }
+
+  private async pay(chatId: number, planId: string, cardMessageId: number) {
+    const removeButtons = () =>
+      telegramClient.removeButtons(chatId, cardMessageId).catch(() => undefined);
+
+    let plan: IPayPlan;
+    try {
+      plan = await payPlanService.start(planId, chatId);
+    } catch (error) {
+      const waiting = await payPlanService.latestDraft(chatId);
+      if (String(waiting?._id) !== planId) await removeButtons();
+      throw error;
+    }
+    await removeButtons();
+
+    const count = plan.lines.filter((line) => !line.blockedReason).length;
+    const text = `⏳ Paying ${people(count)}…`;
+    const sent = await telegramClient.sendMessage(chatId, text);
+    await payPlanService.update(plan._id, {
+      progressMessageId: sent.message_id,
+      lastProgress: text,
+    });
+  }
+
+  private async cancel(chatId: number, planId: string, cardMessageId: number) {
+    const wasCancelled = await payPlanService.cancel(planId, chatId);
+    await telegramClient.removeButtons(chatId, cardMessageId);
+    await telegramClient.sendMessage(
+      chatId,
+      wasCancelled
+        ? "Cancelled. Nothing was sent."
+        : "That plan was no longer waiting, so there was nothing to cancel."
+    );
+  }
+
+  private async planOf(transactionId: string, chatId: number) {
+    const transaction = await Transaction.findById(transactionId)
+      .select("transfer")
+      .lean();
+    return transaction
+      ? PayPlan.findOne({ transfer: transaction.transfer, chatId }).lean<IPayPlan>()
+      : null;
+  }
+
+  private async retry(chatId: number, transactionId: string, messageId: number) {
+    const plan = await this.planOf(transactionId, chatId);
+    if (!plan) return;
+
+    await payrollService.retryPayout(transactionId);
+    await telegramClient.removeButtons(chatId, messageId);
+    const sent = await telegramClient.sendMessage(chatId, "⏳ Sending it again…");
+    await payPlanService.update(plan._id, {
+      status: PayPlanStatus.PAYING,
+      progressMessageId: sent.message_id,
+      lastProgress: null,
+      slowNoticeSent: false,
+    });
+  }
+
+  private async returnMoney(chatId: number, transactionId: string, messageId: number) {
+    const plan = await this.planOf(transactionId, chatId);
+    if (!plan) return;
+
+    this.lastReturnAt = Date.now();
+    const returned = await payrollService.returnFunds(transactionId);
+    const progress = await this.progress(plan);
+    await telegramClient.editMessage(chatId, messageId, renderResult(progress), {
+      html: true,
+      buttons: resultButtons(progress),
+    });
+    await telegramClient.sendMessage(
+      chatId,
+      returned
+        ? `${naira(returned.amountInKobo)} is back in the balance.`
+        : "The money is back in the balance."
+    );
+  }
+
+  private async progress(plan: IPayPlan) {
+    const transactions = await Transaction.find({ transfer: plan.transfer })
+      .sort({ _id: 1 })
+      .populate("employee")
+      .lean();
+    return progressOf(transactions as any);
+  }
+
+  /** Reports on plans that are being paid. Reads the database, so a restart loses nothing. */
+  async watchPlans() {
+    if (this.isWatching) return;
+    this.isWatching = true;
+
+    try {
+      for (const plan of await payPlanService.recoverStalledStarts()) {
+        await telegramClient.sendMessage(
+          plan.chatId,
+          "The last plan did not start, so nothing was sent. Ask for it again when you are ready."
+        );
+      }
+
+      for (const plan of await payPlanService.payingPlans()) {
+        await this.reportOn(plan).catch((error) =>
+          logger.error(`Could not report on pay plan ${plan._id}: ${error}`)
+        );
+      }
+    } finally {
+      this.isWatching = false;
+    }
+  }
+
+  private async reportOn(plan: IPayPlan) {
+    const progress = await this.progress(plan);
+    if (progress.total === 0) return;
+
+    if (progress.pending > 0) {
+      const text = renderProgress(progress);
+      if (text !== plan.lastProgress && plan.progressMessageId) {
+        await telegramClient.editMessage(plan.chatId, plan.progressMessageId, text);
+        await payPlanService.update(plan._id, { lastProgress: text });
+      }
+
+      const isSlow = Date.now() - plan.updatedAt.getTime() > SLOW_NOTICE_MS;
+      if (isSlow && !plan.slowNoticeSent) {
+        await payPlanService.update(plan._id, { slowNoticeSent: true });
+        await telegramClient.sendMessage(
+          plan.chatId,
+          `${progress.pending} of ${progress.total} are still on their way to the bank. I will tell you when they land.`
+        );
+      }
+      return;
+    }
+
+    await payPlanService.update(plan._id, { status: PayPlanStatus.DONE });
+    if (plan.progressMessageId) {
+      await telegramClient
+        .editMessage(plan.chatId, plan.progressMessageId, "Finished.")
+        .catch(() => undefined);
+    }
+    await telegramClient.sendMessage(plan.chatId, renderResult(progress), {
+      html: true,
+      buttons: resultButtons(progress),
+    });
+  }
+
+  /** Tells everyone in the chat when money arrives in the balance. */
+  async watchBalance() {
+    const key = `balance:${bachsClient.mode}`;
+    const { availableKobo } = await payrollService.getPayrollBalance();
+    const previous = await PayrollChatState.findOneAndUpdate(
+      { key },
+      { $set: { value: availableKobo } },
+      { upsert: true }
+    ).lean();
+
+    const before = typeof previous?.value === "number" ? previous.value : null;
+    if (before === null || availableKobo <= before) return;
+
+    // A returned salary or a payment still settling also moves the balance up.
+    const isOwnDoing =
+      Date.now() - this.lastReturnAt < QUIET_AFTER_RETURN_MS ||
+      (await payPlanService.payingPlans()).length > 0;
+    if (isOwnDoing) return;
+
+    const allowed = allowedUserIds();
+    const chats = await PayrollChat.find().select("chatId userId").lean();
+    for (const chat of chats.filter((c) => allowed.has(c.userId))) {
+      await telegramClient
+        .sendMessage(
+          chat.chatId,
+          `💰 ${naira(availableKobo - before)} arrived. The balance is now ${naira(availableKobo)}.`
+        )
+        .catch(() => undefined);
+    }
+  }
+}
+
+class UnreadableFile extends Error {}
+
+const payrollChatBot = new PayrollChatBot();
+
+export default payrollChatBot;

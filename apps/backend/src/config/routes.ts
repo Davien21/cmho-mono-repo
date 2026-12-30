@@ -19,6 +19,7 @@ import activityTrackingRouter from "../modules/activity-tracking/activity-tracki
 import notificationsRouter from "../modules/notifications/trigger_notifications.router";
 import backupsRouter from "../modules/backups/backups.router";
 import inventoryBalancesRouter from "../modules/inventory-balances/inventory-balances.router";
+import payrollChatRouter from "../modules/payroll-chat/payroll-chat.router";
 
 router.use(authRouter);
 router.use(banksRouter);
@@ -38,5 +39,6 @@ router.use(activityTrackingRouter);
 router.use(notificationsRouter);
 router.use(backupsRouter);
 router.use(inventoryBalancesRouter);
+router.use(payrollChatRouter);
 
 export default router;

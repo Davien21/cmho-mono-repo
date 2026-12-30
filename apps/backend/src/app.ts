@@ -16,6 +16,7 @@ import { CookieNames } from "./utils/cookie-names";
 import { extraHeaders } from "./middlewares/extra-headers";
 import { handleBackups } from "./services/backup.service";
 import { startPayroll } from "./modules/transfers/payroll.startup";
+import { startPayrollChat } from "./modules/payroll-chat/payroll-chat.startup";
 
 const app = express();
 openDBConnection();
@@ -23,6 +24,8 @@ openDBConnection();
 handleBackups();
 
 startPayroll();
+
+startPayrollChat();
 
 parseEnv();
 
