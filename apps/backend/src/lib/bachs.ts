@@ -12,6 +12,7 @@ import {
   BachsPayout,
   BachsPayoutDestination,
   BachsTransfer,
+  BachsVirtualAccount,
 } from "./bachs.types";
 
 const BASE_URLS: Record<BachsMode, string> = {
@@ -301,6 +302,24 @@ class BachsClient {
       availableKobo: naira ? nairaStringToKobo(naira.available_balance) : 0,
       pendingKobo: naira ? nairaStringToKobo(naira.pending_balance) : 0,
     };
+  }
+
+  /**
+   * The naira bank account number that funds the platform, or one connected account. Null
+   * when Bachs answers that there is none (or the key may not read it).
+   */
+  async getVirtualAccount(
+    accountId?: string
+  ): Promise<BachsVirtualAccount | null> {
+    try {
+      return await this.get<BachsVirtualAccount>("/v1/virtual-accounts", {
+        accountId,
+        params: { currency: CURRENCY },
+      });
+    } catch (error) {
+      if (error instanceof BachsError && error.refused) return null;
+      throw error;
+    }
   }
 
   createTransfer(transfer: {

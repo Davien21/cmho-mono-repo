@@ -90,6 +90,18 @@ Each payment has a `status` and a `fundsLocation`:
 | `failed`   | `employee_balance` | The payout failed. The salary sits in the employee's Bachs balance. |
 | `reversed` | `platform`         | A failed salary that was returned to the platform balance.     |
 
+**GET** `/api/v1/transactions` also takes `month` (`2026-12`) and `employee` (an employee
+id). **GET** `/api/v1/transactions/months` returns one line per month with the amount paid and
+how many payments were paid, pending, failed or returned. Months follow Lagos time.
+
+**GET** `/api/v1/transactions/unfinished` lists the payments that stop an employee being paid
+again: pending ones, and failed ones whose money is held for the employee.
+
+**GET** `/api/v1/dashboard/funding-account` returns the bank account the hospital sends money
+to (`accountNumber`, `accountName`, `bankName`), read from Bachs: the funding account's when
+`BACHS_FUNDING_ACCOUNT_ID` is set, otherwise the platform's. `data` is `null` when there is
+no number or the key has no `virtual_accounts:read` scope.
+
 ### Check pending payments
 
 **POST** `/api/v1/transfers/reconcile` asks Bachs for the result of every pending payment.

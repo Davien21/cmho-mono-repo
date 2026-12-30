@@ -42,6 +42,15 @@ export interface BachsBalance {
   pending_balance: string;
 }
 
+export interface BachsVirtualAccount {
+  id: string;
+  currency: string;
+  account_number: string;
+  account_name: string;
+  bank_name: string;
+  status: string;
+}
+
 export interface BachsTransfer {
   id: string;
   source: string;

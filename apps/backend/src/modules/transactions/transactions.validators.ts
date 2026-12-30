@@ -9,6 +9,16 @@ export const getTransactionsSchema = paginationQuerySchema.shape({
     .optional()
     .oneOf(Object.values(TransactionStatus), "Invalid transaction status")
     .label("Transaction status filter"),
+  month: yup
+    .string()
+    .optional()
+    .matches(/^\d{4}-(0[1-9]|1[0-2])$/, "Month must look like 2026-12")
+    .label("Month"),
+  employee: yup
+    .string()
+    .optional()
+    .matches(/^[0-9a-fA-F]{24}$/, "Invalid employee ID")
+    .label("Employee"),
 });
 
 export type GetTransactionsQuerySchema = yup.InferType<

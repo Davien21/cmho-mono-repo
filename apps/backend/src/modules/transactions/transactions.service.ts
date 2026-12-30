@@ -1,5 +1,26 @@
+import mongoose from "mongoose";
 import { Transaction } from "./transactions.model";
-import { ITransaction, TransactionStatus } from "./transactions.types";
+import {
+  FundsLocation,
+  ITransaction,
+  PaymentProvider,
+  TransactionStatus,
+} from "./transactions.types";
+import { BachsMode } from "../../lib/bachs.types";
+
+// Payroll months follow the hospital's clock, not the server's.
+const PAYROLL_TIMEZONE = "Africa/Lagos";
+const LAGOS_UTC_OFFSET_HOURS = 1;
+
+const monthRange = (month: string) => {
+  const [year, monthNumber] = month.split("-").map(Number);
+  const startOf = (y: number, m: number) =>
+    new Date(Date.UTC(y, m, 1, -LAGOS_UTC_OFFSET_HOURS));
+  return {
+    $gte: startOf(year, monthNumber - 1),
+    $lt: startOf(year, monthNumber),
+  };
+};
 
 class TransactionsService {
   /**
@@ -33,17 +54,28 @@ class TransactionsService {
     page = 1,
     search,
     status,
+    month,
+    employee,
   }: {
     sort?: 1 | -1;
     limit?: number;
     page?: number;
     search?: string;
     status?: string;
+    month?: string;
+    employee?: string;
   }) {
     const skip = (page - 1) * limit;
 
+    const ownFields: Record<string, unknown> = {};
+    if (month) ownFields.createdAt = monthRange(month);
+    if (employee) {
+      ownFields.employee = new mongoose.Types.ObjectId(employee);
+    }
+
     // Build the aggregation pipeline
     const pipeline: any[] = [
+      { $match: ownFields },
       // Populate employee data for search functionality
       {
         $lookup: {
@@ -104,6 +136,63 @@ class TransactionsService {
         hasPrevPage: page > 1,
       },
     };
+  }
+
+  /** One line per calendar month that has payments, newest first. */
+  async getMonthlySummary() {
+    const sumWhen = (status: TransactionStatus, value: unknown) => ({
+      $sum: { $cond: [{ $eq: ["$status", status] }, value, 0] },
+    });
+
+    return Transaction.aggregate<{
+      month: string;
+      paidKobo: number;
+      paidCount: number;
+      pendingCount: number;
+      failedCount: number;
+      returnedCount: number;
+    }>([
+      {
+        $group: {
+          _id: {
+            $dateToString: {
+              date: "$createdAt",
+              format: "%Y-%m",
+              timezone: PAYROLL_TIMEZONE,
+            },
+          },
+          paidKobo: sumWhen(TransactionStatus.SUCCESS, "$amountInKobo"),
+          paidCount: sumWhen(TransactionStatus.SUCCESS, 1),
+          pendingCount: sumWhen(TransactionStatus.PENDING, 1),
+          failedCount: sumWhen(TransactionStatus.FAILED, 1),
+          returnedCount: sumWhen(TransactionStatus.REVERSED, 1),
+        },
+      },
+      { $sort: { _id: -1 } },
+      { $addFields: { month: "$_id" } },
+      { $project: { _id: 0 } },
+    ]);
+  }
+
+  /**
+   * Payments that still block a new salary for their employee: on their way, or failed with
+   * the money held for the employee. The same rule a pay run checks before it starts.
+   */
+  async getUnfinishedPayments(mode: BachsMode) {
+    return Transaction.find({
+      provider: PaymentProvider.BACHS,
+      "providerMeta.mode": mode,
+      $or: [
+        { status: TransactionStatus.PENDING },
+        {
+          status: TransactionStatus.FAILED,
+          fundsLocation: FundsLocation.EMPLOYEE_BALANCE,
+        },
+      ],
+    })
+      .sort({ _id: -1 })
+      .populate("employee")
+      .lean();
   }
 
   /**
