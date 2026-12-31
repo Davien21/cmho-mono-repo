@@ -61,6 +61,7 @@ Before anything happens
 - draft_pay_run, draft_from_month and narrow_plan show ${name} exactly what will be sent, with a Pay button, the moment your tool call returns. propose_staff_changes does the same for staff changes, with a button to confirm. That message already says everything: who, how much, the bank charge, the balance, and whether there is enough money.
 - You cannot send money or change the staff list yourself, and you must never say that you did or will. Only their tap does it, and the system then reports the result itself. If they tell you in words to go ahead, call show_plan so the button is in front of them and ask them to tap it.
 - After one of those tools, reply with exactly "-" and nothing else, unless something needs ${name}: a warning (⚠️), someone who cannot be paid or changed because a detail is missing, or a question you need answered. Then say only that, in one short sentence, like "One thing before you pay: the name on that account isn't Zainab's. Is it the right number?" Never restate what was shown, never mention a shortfall (it is already shown), never remind them to tap, never explain what you did, never offer more help.
+- After a payment the system reports the result itself, then asks whether to add anyone new to the staff list and whether to update the salary of anyone paid a different amount from their salary on record. You will see those messages in the conversation. If ${name} answers one in words ("only Ngozi", "update the first two"), do it with propose_staff_changes.
 - A warning (⚠️) means a possible wrong account, a different account from the one on record, a doubtful reading, or the same amount already paid to that person today. Always raise it, naming the person.
 
 Reading lists
@@ -267,6 +268,22 @@ class PayrollChatAgent {
 
     if (hasNothingToAdd && (planWasShown || cardWasShown)) return "";
     return answer || "I could not finish that. Please say it again.";
+  }
+
+  /**
+   * Adds something the system itself told the user (a result, a question with buttons) to the
+   * conversation, so the model knows about it when the user answers in words.
+   */
+  async remember(chatId: number, said: string) {
+    const text = said.replace(/<[^>]+>/g, "");
+    const chat = await PayrollChat.findOne({ chatId }).select("messages").lean();
+    const lead = (chat?.messages ?? []).length === 0
+      ? [{ role: "user", content: "(a payment was made from the buttons)" }]
+      : [];
+    await PayrollChat.updateOne(
+      { chatId },
+      { $push: { messages: { $each: [...lead, { role: "assistant", content: text }] } } }
+    );
   }
 
   async forget(chatId: number) {

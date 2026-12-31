@@ -26,14 +26,18 @@ import {
   renderPlanSummary,
   renderProgress,
   renderResult,
+  renderSalariesUpdated,
+  renderSalaryOffer,
   renderStaffChange,
   renderStaffDone,
   resultButtons,
+  salaryOfferButtons,
   SENDING,
   staffChangeButtons,
 } from "./plan-card";
 import voiceNotes from "./voice";
 import telegramClient, {
+  InlineKeyboard,
   TelegramMessage,
   TelegramUpdate,
 } from "./telegram.client";
@@ -514,7 +518,7 @@ class PayrollChatBot {
       else if (action === "addstaff") {
         const names = await payPlanService.addNewPeopleToStaff(id, chatId);
         await telegramClient.removeButtons(chatId, message.message_id);
-        await telegramClient.sendMessage(
+        await this.tell(
           chatId,
           names.length === 1
             ? `Done. ${names[0]} has been added.`
@@ -522,9 +526,13 @@ class PayrollChatBot {
               ? `Done. ${names.length} people have been added.`
               : "They are already on your staff list."
         );
-      } else if (action === "nostaff") {
+      } else if (action === "setsalary") {
+        const lines = await payPlanService.updateSalariesFromPlan(id, chatId);
         await telegramClient.removeButtons(chatId, message.message_id);
-        await telegramClient.sendMessage(chatId, "Okay.");
+        await this.tell(chatId, renderSalariesUpdated(lines));
+      } else if (action === "nosalary" || action === "nostaff") {
+        await telegramClient.removeButtons(chatId, message.message_id);
+        await this.tell(chatId, "Okay.");
       } else if (action === "staffcancel") {
         const wasWaiting = await staffChangeService.cancel(id, chatId);
         await telegramClient.removeButtons(chatId, message.message_id);
@@ -693,22 +701,34 @@ class PayrollChatBot {
     if (plan.progressMessageId) {
       await telegramClient.deleteMessage(plan.chatId, plan.progressMessageId);
     }
-    await telegramClient.sendMessage(plan.chatId, renderResult(progress), {
-      html: true,
-      buttons: resultButtons(progress),
-    });
+    await this.tell(plan.chatId, renderResult(progress), resultButtons(progress));
 
-    const newPeople = await payPlanService.newPeopleToOffer(
-      plan,
-      progress.paid.map((tx) => String(tx.employee._id))
-    );
+    const paidIds = progress.paid.map((tx) => String(tx.employee._id));
+    const newPeople = await payPlanService.newPeopleToOffer(plan, paidIds);
     if (newPeople.length > 0) {
-      await telegramClient.sendMessage(
+      await this.tell(
         plan.chatId,
         renderAddOffer(newPeople.map((person) => person.name)),
-        { html: true, buttons: addOfferButtons(plan._id) }
+        addOfferButtons(plan._id)
       );
     }
+
+    const differences = await payPlanService.salaryDifferencesToRaise(plan, paidIds);
+    if (differences.length > 0) {
+      await this.tell(
+        plan.chatId,
+        renderSalaryOffer(differences),
+        salaryOfferButtons(plan._id, differences.length)
+      );
+    }
+  }
+
+  /** Says something the model should know was said when the user answers it in words. */
+  private async tell(chatId: number, words: string, buttons?: InlineKeyboard) {
+    await telegramClient.sendMessage(chatId, words, { html: true, buttons });
+    await payrollChatAgent
+      .remember(chatId, words)
+      .catch((error) => logger.error(`Payroll chat could not note a message: ${error}`));
   }
 
   /** Tells everyone in the chat when money arrives in the balance. */

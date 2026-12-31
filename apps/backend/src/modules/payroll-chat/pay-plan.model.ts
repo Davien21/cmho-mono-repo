@@ -24,6 +24,8 @@ export interface IPayPlanLine {
   bank: IEmployeeBank | null;
   email: string | null;
   isNewPerson: boolean;
+  /** On the staff list, as opposed to someone only ever paid as an outsider. */
+  onStaffList: boolean;
   salaryOnRecordKobo: number | null;
   bankChanged: boolean;
   notes: string[];
@@ -49,6 +51,8 @@ export interface IPayPlan {
   slowNoticeSent?: boolean;
   /** People new on this plan whom the user has already been asked about adding to staff. */
   addAsked?: ObjectId[];
+  /** Staff paid an amount other than their salary, whom the user was asked about. */
+  salaryAsked?: ObjectId[];
   expiresAt: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -73,6 +77,7 @@ const lineSchema = new Schema<IPayPlanLine>(
     bank: { type: bankSchema, default: null },
     email: { type: String, default: null },
     isNewPerson: { type: Boolean, default: false },
+    onStaffList: { type: Boolean, default: false },
     salaryOnRecordKobo: { type: Number, default: null },
     bankChanged: { type: Boolean, default: false },
     notes: { type: [String], default: [] },
@@ -102,6 +107,7 @@ const payPlanSchema = new Schema<IPayPlan>(
     failureReason: { type: String, default: null },
     slowNoticeSent: { type: Boolean, default: false },
     addAsked: { type: [Schema.Types.ObjectId], default: [] },
+    salaryAsked: { type: [Schema.Types.ObjectId], default: [] },
     expiresAt: { type: Date, required: true },
   },
   { timestamps: true }
@@ -111,3 +117,8 @@ export const PayPlan = model<IPayPlan>("PayPlan", payPlanSchema);
 
 export const payableLines = (plan: Pick<IPayPlan, "lines">) =>
   plan.lines.filter((line) => !line.blockedReason);
+
+export const differsFromSalary = (line: IPayPlanLine) =>
+  line.onStaffList &&
+  line.salaryOnRecordKobo !== null &&
+  line.salaryOnRecordKobo !== line.amountKobo;

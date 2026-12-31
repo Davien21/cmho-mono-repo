@@ -5,7 +5,12 @@ import {
   TransactionStatus,
 } from "../transactions/transactions.types";
 import { escapeHtml, naira, people } from "./format";
-import { IPayPlan, IPayPlanLine, payableLines } from "./pay-plan.model";
+import {
+  differsFromSalary,
+  IPayPlan,
+  IPayPlanLine,
+  payableLines,
+} from "./pay-plan.model";
 import type { PlanTotals } from "./pay-plan.service";
 import {
   IStaffChange,
@@ -27,9 +32,14 @@ const bankLine = (line: IPayPlanLine, showFullBank: boolean) => {
   return `${line.bank.bank_name} ${number}${holder}`;
 };
 
-// Only warnings are shown under a person: everything else made the card long to read.
-const warningsOf = (line: IPayPlanLine) =>
-  line.notes.filter((note) => note.startsWith("⚠️"));
+// Only what could be a mistake is shown under a person: a warning, or an amount that is not
+// the salary on record. Everything else made the card long to read.
+const warningsOf = (line: IPayPlanLine) => [
+  ...line.notes.filter((note) => note.startsWith("⚠️")),
+  ...(differsFromSalary(line)
+    ? [`Salary on record is ${naira(line.salaryOnRecordKobo ?? 0)}`]
+    : []),
+];
 
 const splitIntoMessages = (blocks: string[]) => {
   const messages: string[] = [];
@@ -290,6 +300,35 @@ export const staffChangeButtons = (change: IStaffChange): InlineKeyboard | undef
     [{ text: "Cancel", callback_data: `staffcancel:${change._id}` }],
   ];
 };
+
+export const renderSalaryOffer = (lines: IPayPlanLine[]) => {
+  if (lines.length === 1) {
+    const [line] = lines;
+    return `${escapeHtml(line.name)} was paid ${naira(line.amountKobo)}, but the salary on record is ${naira(line.salaryOnRecordKobo ?? 0)}. Would you like to update it?`;
+  }
+  const rows = lines.map(
+    (line) =>
+      `${escapeHtml(line.name)}: paid ${naira(line.amountKobo)}, salary ${naira(line.salaryOnRecordKobo ?? 0)}`
+  );
+  return `These were paid a different amount from their salary on record:\n${rows.join("\n")}\nWould you like to update their salaries? Tap below for all of them, or tell me which ones.`;
+};
+
+export const salaryOfferButtons = (planId: unknown, count: number): InlineKeyboard => [
+  [
+    {
+      text: count === 1 ? "Yes, update" : "Update all",
+      callback_data: `setsalary:${planId}`,
+    },
+    { text: "No", callback_data: `nosalary:${planId}` },
+  ],
+];
+
+export const renderSalariesUpdated = (lines: IPayPlanLine[]) =>
+  lines.length === 1
+    ? `Done. ${escapeHtml(lines[0].name)}'s salary is now ${naira(lines[0].amountKobo)}.`
+    : lines.length > 1
+      ? `Done. ${lines.length} salaries updated.`
+      : "There was nothing left to update.";
 
 export const renderAddOffer = (names: string[]) =>
   names.length === 1

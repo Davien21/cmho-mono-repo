@@ -22,6 +22,7 @@ import { resolveWrittenAmounts } from "./amount-units";
 import { naira } from "./format";
 import { matchBank, matchEmployee, isSameName, namesOverlap } from "./matching";
 import {
+  differsFromSalary,
   IPayPlan,
   IPayPlanLine,
   PayPlan,
@@ -243,6 +244,7 @@ class PayPlanService {
         bank: null,
         email: person.email?.trim().toLowerCase() || null,
         isNewPerson: false,
+        onStaffList: false,
         salaryOnRecordKobo: null,
         bankChanged: false,
         notes: person.doubt ? [`⚠️ Hard to read, please check: ${person.doubt}`] : [],
@@ -276,6 +278,7 @@ class PayPlanService {
         line.employee = employee._id;
         line.name = employee.name;
         line.email = employee.email || line.email;
+        line.onStaffList = !employee.isPayee;
         line.salaryOnRecordKobo = nairaToKobo(employee.salary);
       } else {
         line.isNewPerson = true;
@@ -606,12 +609,7 @@ class PayPlanService {
    */
   private async restoreSalaries(plan: IPayPlan) {
     for (const line of plan.lines) {
-      const wasChanged =
-        line.employee &&
-        !line.isNewPerson &&
-        line.salaryOnRecordKobo !== null &&
-        line.salaryOnRecordKobo !== line.amountKobo;
-      if (!wasChanged) continue;
+      if (!line.employee || !differsFromSalary(line)) continue;
       await Employee.updateOne(
         { _id: line.employee, isPayee: { $ne: true }, salary: koboToNaira(line.amountKobo) },
         { $set: { salary: koboToNaira(line.salaryOnRecordKobo!) } }
@@ -637,6 +635,42 @@ class PayPlanService {
       .lean<IEmployee[]>();
     await PayPlan.updateOne({ _id: plan._id }, { $addToSet: { addAsked: { $each: ids } } });
     return people;
+  }
+
+  /** Staff whose payment landed at an amount other than their salary on record. */
+  async salaryDifferencesToRaise(plan: IPayPlan, paidEmployeeIds: string[]) {
+    const asked = new Set((plan.salaryAsked ?? []).map(String));
+    const lines = plan.lines.filter(
+      (line) =>
+        differsFromSalary(line) &&
+        paidEmployeeIds.includes(String(line.employee)) &&
+        !asked.has(String(line.employee))
+    );
+    if (lines.length === 0) return [];
+    await PayPlan.updateOne(
+      { _id: plan._id },
+      { $addToSet: { salaryAsked: { $each: lines.map((line) => line.employee) } } }
+    );
+    return lines;
+  }
+
+  /** Makes the amount just paid the salary on record for the people a plan asked about. */
+  async updateSalariesFromPlan(planId: string, chatId: number) {
+    const plan = await this.findForChat(planId, chatId);
+    const asked = new Set((plan.salaryAsked ?? []).map(String));
+    const lines = plan.lines.filter(
+      (line) => differsFromSalary(line) && asked.has(String(line.employee))
+    );
+    const updated: IPayPlanLine[] = [];
+    for (const line of lines) {
+      const result = await Employee.updateOne(
+        { _id: line.employee, isDeleted: { $ne: true } },
+        { $set: { salary: koboToNaira(line.amountKobo) } }
+      );
+      if (result.modifiedCount > 0) updated.push(line);
+    }
+    await PayPlan.updateOne({ _id: plan._id }, { $set: { salaryAsked: [] } });
+    return updated;
   }
 
   /** Puts the people a plan asked about onto the staff list. Returns their names. */

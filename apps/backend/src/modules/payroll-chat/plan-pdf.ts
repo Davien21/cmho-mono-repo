@@ -1,7 +1,12 @@
 import PDFDocument from "pdfkit";
 import { koboToNaira } from "../../utils/money";
 import { PAYROLL_TIMEZONE } from "../transactions/transactions.service";
-import { IPayPlan, IPayPlanLine, payableLines } from "./pay-plan.model";
+import {
+  differsFromSalary,
+  IPayPlan,
+  IPayPlanLine,
+  payableLines,
+} from "./pay-plan.model";
 import type { PlanTotals } from "./pay-plan.service";
 
 const MARGIN = 40;
@@ -45,10 +50,14 @@ const amount = (kobo: number) =>
   });
 
 const warningsOf = (line: IPayPlanLine) =>
-  line.notes
-    .filter((note) => note.startsWith("⚠️"))
-    .map((note) => plain(note.replace(/^⚠️?\s*/, "")))
-    .join("\n");
+  [
+    ...line.notes
+      .filter((note) => note.startsWith("⚠️"))
+      .map((note) => plain(note.replace(/^⚠️?\s*/, ""))),
+    ...(differsFromSalary(line)
+      ? [`Salary on record is ${amount(line.salaryOnRecordKobo ?? 0)}`]
+      : []),
+  ].join("\n");
 
 /** The full breakdown of a plan as a table, for plans too long to read in a chat message. */
 export const renderPlanPdf = (plan: IPayPlan, totals: PlanTotals): Promise<Buffer> =>
