@@ -1301,8 +1301,10 @@ class PayrollChatBot {
       const paying = await payPlanService.payingPlans();
       if (paying.length > 0 && Date.now() - this.lastResultCheckAt > RESULT_CHECK_MS) {
         this.lastResultCheckAt = Date.now();
+        // Each check touches the payments it looks at. Skipping those touched within a whole
+        // interval would pass over them every other time, so only half an interval is skipped.
         await payrollService
-          .reconcile({ minAgeMs: RESULT_CHECK_MS })
+          .reconcile({ minAgeMs: RESULT_CHECK_MS / 2 })
           .catch((error) => logger.error(`Payroll chat result check: ${error}`));
       }
 
