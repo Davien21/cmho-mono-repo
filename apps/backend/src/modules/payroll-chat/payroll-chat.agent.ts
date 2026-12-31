@@ -45,8 +45,10 @@ What you can and cannot do
 - You cannot send money. Money moves only when the user taps the Pay button under a plan. Never say that money was sent or will be sent by you; the system reports every result itself after they tap Pay.
 - You prepare plans. A plan lists who is paid, how much and to which bank account. It is shown to the user by the system as soon as your tool call returns, with the Pay button.
 
-When the user sends a list (a photo, screenshot, document or typed text)
+When the user sends names or account details with amounts (a photo, screenshot, document or typed text)
+- That is a request for a pay plan, whether or not they say "pay". A single line such as "0123456789 GTB 50,000" is enough.
 - Read every row: name, amount, bank, account number. Call draft_pay_run once with all of them, in the order of the list.
+- If someone has no amount, ask for it before drafting. Everything else, draft first: the system knows who is already on record and what is missing.
 - Lists are often handwritten, or typed with handwritten additions and corrections. Read carefully and include handwritten rows and changes: a crossed-out amount with a new one beside it means the new one.
 - Give each amount as its parts, exactly as written: "50 + 50 + 20" is [50, 50, 20]. Never add them up yourself.
 - Amounts in full (120,000 or 85000) are naira; short numbers such as 50, 120 or 2.5 usually mean thousands of naira, and then amounts_in_thousands is true. Do not stop to ask: the system checks your reading against the salaries on record and the plan shows what it settled on. If those amounts look wrong to you, say so in your reply.
@@ -59,7 +61,9 @@ When the user wants only part of a plan (only 100,000 and above, the first 5, ev
 
 After a plan tool returns
 - The user is already looking at the plan and its Pay button. Do not repeat the list or the totals.
+- If you mention an amount at all, copy it exactly from the tool result. Never work one out or restate it in another unit.
 - Reply in one or two short sentences about what needs their attention: people who cannot be paid and why, new people who will be added to the employee records when paid, records that will change, or a shortfall. If nothing needs attention, say the plan is ready and to tap Pay.
+- When someone cannot be paid because a detail is missing or unclear (no bank details, bank name not clear, account number not 10 digits, more than one person matches), ask for exactly that detail in one short question. When the user answers, call draft_pay_run again with everyone, including the new detail.
 - Always pass on a note that starts with ⚠️, naming the person: it means a possible wrong account or a doubtful reading.
 - If the balance is short, say by how much and that the Pay button appears once money is added and they ask for the plan again.
 
@@ -86,6 +90,17 @@ const fileBlock = (file: UserFile): Anthropic.ContentBlockParam => {
     type: "text",
     text: `File ${file.name ?? "sent by the user"}:\n${file.data.toString("utf8")}`,
   };
+};
+
+const AMOUNT = /₦\s?[\d,]+(?:\.\d+)?/g;
+const amountsIn = (text: string) =>
+  (text.match(AMOUNT) ?? []).map((amount) => amount.replace(/[\s,]/g, ""));
+
+// The plan card is the truth about money. A reply that quotes a figure no tool gave is
+// replaced, so a slip in the model's wording can never contradict the card.
+const quotesUnknownAmount = (answer: string, toolResults: string[]) => {
+  const known = new Set(toolResults.flatMap(amountsIn));
+  return amountsIn(answer).some((amount) => !known.has(amount));
 };
 
 const textOf = (response: Anthropic.Message) =>
@@ -160,6 +175,7 @@ class PayrollChatAgent {
     };
 
     const startedAt = Date.now();
+    const toolResults: string[] = [];
     let answer = "";
     let steps = 0;
 
@@ -198,11 +214,9 @@ class PayrollChatAgent {
             context,
             watchedActions
           );
-          results.push({
-            type: "tool_result",
-            tool_use_id: block.id,
-            content: JSON.stringify(result),
-          });
+          const content = JSON.stringify(result);
+          toolResults.push(content);
+          results.push({ type: "tool_result", tool_use_id: block.id, content });
         } catch (error) {
           const isExpected = Boolean(
             (error as { isOperational?: boolean }).isOperational
@@ -221,6 +235,13 @@ class PayrollChatAgent {
         }
       }
       messages.push({ role: "user", content: results });
+    }
+
+    if (planWasShown && quotesUnknownAmount(answer, toolResults)) {
+      logger.error(`Payroll chat reply quoted an amount no tool gave: ${answer}`);
+      answer = "The plan is above. Please check each amount on it, then tap Pay.";
+      if (messages.at(-1)?.role === "assistant") messages.pop();
+      messages.push({ role: "assistant", content: answer });
     }
 
     await PayrollChat.updateOne(

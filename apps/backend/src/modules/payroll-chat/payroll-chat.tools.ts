@@ -67,7 +67,7 @@ export const tools: Anthropic.Tool[] = [
   {
     name: "draft_pay_run",
     description:
-      "Makes a pay plan from a list the user sent and shows it to them with a Pay button. Sends no money. Include every person on the list.",
+      "Makes a pay plan from the people, account details and amounts the user sent, and shows it to them with a Pay button. Sends no money. Include every person. People it cannot pay come back in cannot_pay with the reason.",
     input_schema: {
       type: "object",
       properties: {
@@ -76,7 +76,11 @@ export const tools: Anthropic.Tool[] = [
           items: {
             type: "object",
             properties: {
-              name: { type: "string" },
+              name: {
+                type: "string",
+                description:
+                  "Leave out when only an account number is given: the name the bank holds for the account is used.",
+              },
               amount_parts: {
                 type: "array",
                 items: { type: "number" },
@@ -95,7 +99,7 @@ export const tools: Anthropic.Tool[] = [
                   "Only when part of this row was not clearly legible: say what, in a few words, e.g. `amount could be 15 or 75` or `surname unclear`. Leave out for a clear row.",
               },
             },
-            required: ["name", "amount_parts"],
+            required: ["amount_parts"],
           },
         },
         amounts_in_thousands: {
@@ -287,7 +291,21 @@ const draftPayRun = async (args: Args, context: ChatContext, actions: ChatAction
     Boolean(args.amounts_in_thousands)
   );
   const totals = await actions.showPlan(plan, { replacedCards });
-  return summarisePlan(plan, totals);
+
+  const multiplier = args.amounts_in_thousands ? 1000 : 1;
+  const wasCorrected = plan.lines.some(
+    (line, index) =>
+      line.amountKobo !== toKobo((people[index]?.written ?? 0) * multiplier)
+  );
+  return {
+    ...summarisePlan(plan, totals),
+    ...(wasCorrected
+      ? {
+          amounts_corrected:
+            "Your reading of naira versus thousands was not used for every row. The amounts listed here are the right ones.",
+        }
+      : {}),
+  };
 };
 
 const draftFromMonth = async (args: Args, context: ChatContext, actions: ChatActions) => {

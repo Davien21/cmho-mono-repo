@@ -30,7 +30,9 @@ const QUIET_AFTER_RETURN_MS = 2 * 60 * 1000;
 
 const WELCOME = `Hello. I help you pay salaries.
 
-Send me a list of who to pay: a photo, a screenshot, a PDF or just typed names and amounts. Or say "pay everyone the same as last month".
+Send me who to pay and how much: a photo, a screenshot, a PDF, or just type it, for example "0123456789 GTB 50,000". Or say "same as last month".
+
+If something is missing, I will ask.
 
 I will show you a plan first. Nothing is sent until you tap Pay.`;
 

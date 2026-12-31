@@ -208,9 +208,10 @@ class PayPlanService {
     }));
 
     for (const person of people) {
+      const label = person.name || `Account ${person.accountNumber ?? "with no name"}`;
       const line: IPayPlanLine = {
-        listedName: person.name,
-        name: person.name.trim(),
+        listedName: label,
+        name: label,
         employee: null,
         amountKobo: person.amountKobo,
         bank: null,
@@ -254,6 +255,11 @@ class PayPlanService {
         line.isNewPerson = true;
       }
 
+      if (!employee && !person.name && !person.accountNumber) {
+        block("No name and no account number");
+        continue;
+      }
+
       const key = employee
         ? String(employee._id)
         : `${nameKey(person.name)}:${person.accountNumber ?? ""}`;
@@ -274,7 +280,10 @@ class PayPlanService {
         } else {
           line.bank = resolved.bank;
           line.bankChanged = Boolean(employee?.bank);
-          if (!namesOverlap(resolved.bank.account_name, person.name)) {
+          if (!person.name && !employee) {
+            line.name = resolved.bank.account_name;
+            line.notes.push("Name taken from the bank's record of this account");
+          } else if (!namesOverlap(resolved.bank.account_name, line.name)) {
             line.notes.push(
               `⚠️ The bank says this account belongs to ${resolved.bank.account_name}`
             );
