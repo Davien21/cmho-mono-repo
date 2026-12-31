@@ -152,6 +152,9 @@ const payPlanSchema = new Schema<IPayPlan>(
   { timestamps: true }
 );
 
+// Sparse, so the look for plans still owed a message on every watch pass reads only those.
+payPlanSchema.index({ "owedNotSent.due": 1 }, { sparse: true });
+
 export const PayPlan = model<IPayPlan>("PayPlan", payPlanSchema);
 
 export const payableLines = (plan: Pick<IPayPlan, "lines">) =>

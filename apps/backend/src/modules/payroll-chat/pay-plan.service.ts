@@ -1500,7 +1500,8 @@ class PayPlanService {
 
   /** Scheduled plans that were not sent and whose chat has still to be told so. */
   owedNotSent() {
-    return PayPlan.find({ owedNotSent: { $ne: null } }).lean<IPayPlan[]>();
+    // A range on the date, not "is set": only that lets the sparse index answer it.
+    return PayPlan.find({ "owedNotSent.due": { $gt: new Date(0) } }).lean<IPayPlan[]>();
   }
 
   /**

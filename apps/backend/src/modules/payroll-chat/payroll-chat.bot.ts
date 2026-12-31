@@ -1363,6 +1363,15 @@ class PayrollChatBot {
         throw failure;
       }
       logger.error(`Scheduled pay plan ${planId}: "not sent" can never be delivered: ${failure}`);
+      // 400: Telegram will never take that message, so the little that is certain is said plainly.
+      if ((failure as { status?: number }).status === 400 && !this.saidNotSent.has(planId)) {
+        await telegramClient
+          .sendMessage(
+            waiting.chatId,
+            `I couldn't send the payment you scheduled for ${when}, so nothing was sent.`
+          )
+          .catch(() => undefined);
+      }
     }
     this.saidNotSent.delete(planId);
     this.tryAgainAt.delete(planId);
