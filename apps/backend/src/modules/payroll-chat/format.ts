@@ -11,3 +11,5 @@ export const naira = (kobo: number) =>
 
 export const people = (count: number) =>
   count === 1 ? "1 person" : `${count} people`;
+
+export const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;

@@ -1,8 +1,10 @@
 import bachsClient from "../../lib/bachs";
 import { env } from "../../config/env";
 import logger from "../../config/logger";
+import banksService from "../banks/banks.service";
 import { Transaction } from "../transactions/transactions.model";
 import payrollService from "../transfers/payroll.service";
+import { askForBalance, freshBalance } from "./balance";
 import { IPayPlan, PayPlan, PayPlanStatus } from "./pay-plan.model";
 import payPlanService from "./pay-plan.service";
 import payrollChatAgent, { canRead, UserFile } from "./payroll-chat.agent";
@@ -12,7 +14,7 @@ import {
   PayrollChatState,
 } from "./payroll-chat.model";
 import { ChatActions } from "./payroll-chat.tools";
-import { naira } from "./format";
+import { naira, seconds } from "./format";
 import pinService, { PIN_PATTERN, PinStatus } from "./pin.service";
 import staffChangeService from "./staff-change.service";
 import { renderPlanPdf } from "./plan-pdf";
@@ -42,8 +44,14 @@ import telegramClient, {
   TelegramUpdate,
 } from "./telegram.client";
 
-// Long enough to join an album or a photo followed by a typed line into one request.
-const GATHER_MS = 1200;
+// Photos and files can come as an album, one message each, or with a typed line after them,
+// so they are given time to arrive. Typed text and voice notes come alone, and wait only long
+// enough to catch one message that Telegram split in two.
+const GATHER_FILES_MS = 1200;
+const GATHER_MS = 500;
+export const PLAN_WATCH_MS = 4000;
+export const CLOSE_WATCH_MS = 1000;
+const CLOSE_WATCH_FOR_MS = 2 * 60 * 1000;
 const TYPING_REFRESH_MS = 4000;
 const SLOW_NOTICE_MS = 10 * 60 * 1000;
 const QUIET_AFTER_RETURN_MS = 2 * 60 * 1000;
@@ -109,11 +117,15 @@ class PayrollChatBot {
   private queues = new Map<number, Promise<void>>();
   private gathering = new Map<
     number,
-    { messages: TelegramMessage[]; timer: NodeJS.Timeout }
+    { messages: TelegramMessage[]; timer: NodeJS.Timeout; receivedAt: number }
   >();
   private heldWhileLocked = new Map<number, TelegramMessage[]>();
   private lastReturnAt = 0;
   private lastResultCheckAt = 0;
+  private lastWatchAt = 0;
+  // While a payment started or moved in the last two minutes, its result is looked for every
+  // second, so it shows as soon as the bank's notice lands.
+  private watchCloselyUntil = 0;
   private isWatching = false;
 
   get hasAllowedUsers() {
@@ -286,19 +298,33 @@ class PayrollChatBot {
 
   private gather(chatId: number, userId: number, message: TelegramMessage) {
     const pending = this.gathering.get(chatId);
-    if (pending) clearTimeout(pending.timer);
+    if (pending) {
+      clearTimeout(pending.timer);
+    } else {
+      // The wait is put to use: the person sees the bot is on it, and what nearly every reply
+      // needs from the provider is asked for now instead of at the end.
+      void telegramClient.showTyping(chatId);
+      void askForBalance();
+      void banksService.getNigerianBanks().catch(() => undefined);
+    }
+    const receivedAt = pending?.receivedAt ?? Date.now();
     const messages = [...(pending?.messages ?? []), message];
-    const timer = setTimeout(() => {
-      this.gathering.delete(chatId);
-      this.enqueue(chatId, () => this.onRequest(chatId, userId, messages));
-    }, GATHER_MS);
-    this.gathering.set(chatId, { messages, timer });
+    const hasFiles = messages.some((sent) => sent.photo || sent.document);
+    const timer = setTimeout(
+      () => {
+        this.gathering.delete(chatId);
+        this.enqueue(chatId, () => this.onRequest(chatId, userId, messages, receivedAt));
+      },
+      hasFiles ? GATHER_FILES_MS : GATHER_MS
+    );
+    this.gathering.set(chatId, { messages, timer, receivedAt });
   }
 
   private async onRequest(
     chatId: number,
     userId: number,
-    messages: TelegramMessage[]
+    messages: TelegramMessage[],
+    receivedAt = Date.now()
   ) {
     const typed = messages
       .map((message) => message.text ?? message.caption ?? "")
@@ -318,7 +344,7 @@ class PayrollChatBot {
 
     // Answered without the model, so it is instant.
     if (/^\/balance\b/.test(typed)) {
-      const { availableKobo, pendingKobo } = await payrollService.getPayrollBalance();
+      const { availableKobo, pendingKobo } = await freshBalance();
       await telegramClient.sendMessage(
         chatId,
         `Your balance is ${naira(availableKobo)}.${pendingKobo > 0 ? ` Another ${naira(pendingKobo)} is on its way in.` : ""}`
@@ -332,16 +358,22 @@ class PayrollChatBot {
     );
     void telegramClient.showTyping(chatId);
 
+    const startedAt = Date.now();
     try {
       const spoken = await this.hear(chatId, messages);
+      const heardAt = Date.now();
       const text = [typed, spoken].filter(Boolean).join("\n");
       const files = await this.readFiles(messages);
+      const readAt = Date.now();
       const answer = await payrollChatAgent.reply(
         { chatId, userId },
         { text, files, userName: messages[0].from?.first_name },
         this.actionsFor(chatId)
       );
       if (answer) await telegramClient.sendMessage(chatId, answer);
+      logger.info(
+        `Payroll chat reply: ${seconds(Date.now() - receivedAt)} from the message (waited ${seconds(startedAt - receivedAt)}, voice ${seconds(heardAt - startedAt)}, files ${seconds(readAt - heardAt)}, answer ${seconds(Date.now() - readAt)})`
+      );
     } catch (error) {
       logger.error(`Payroll chat request failed: ${error}`);
       const isFileProblem = error instanceof UnreadableFile;
@@ -359,18 +391,21 @@ class PayrollChatBot {
   // What was heard is shown back first, so a misheard name or amount is seen before any plan.
   private async hear(chatId: number, messages: TelegramMessage[]) {
     const heard: string[] = [];
+    let names: string | null = null;
     for (const message of messages) {
       const clip = message.voice ?? message.audio;
       if (!clip) continue;
       if (!voiceNotes.isConfigured) {
         throw new UnreadableFile("Voice notes are not set up yet. Please type it instead.");
       }
+      names ??= await voiceNotes.staffNames().catch(() => "");
 
       let words: string;
       try {
         words = await voiceNotes.transcribe(
           await this.fetch(clip),
-          clip.mime_type ?? "audio/ogg"
+          clip.mime_type ?? "audio/ogg",
+          names
         );
       } catch (error) {
         if (error instanceof UnreadableFile) throw error;
@@ -380,8 +415,9 @@ class PayrollChatBot {
       heard.push(words);
     }
 
+    // The names go to the model too, so it can match a misheard one without looking it up.
     return heard.length > 0
-      ? `[Spoken, then written down by a machine. Names may be misspelled: match them to the staff list by sound, and ask if you are not sure who was meant.]\n${heard.join("\n")}`
+      ? `[Spoken, then written down by a machine. Names may be misspelled: match them to the staff list by sound, and ask if you are not sure who was meant.${names ? ` On the staff list: ${names}.` : ""}]\n${heard.join("\n")}`
       : "";
   }
 
@@ -552,6 +588,7 @@ class PayrollChatBot {
   private async pay(chatId: number, planId: string, cardMessageId: number) {
     const removeButtons = () =>
       telegramClient.removeButtons(chatId, cardMessageId).catch(() => undefined);
+    const tappedAt = Date.now();
     // Sent before any checking, so the tap is seen to have landed.
     const status = await telegramClient.sendMessage(chatId, SENDING);
 
@@ -567,6 +604,8 @@ class PayrollChatBot {
       await telegramClient.editMessage(chatId, status.message_id, messageOf(error));
       return;
     }
+    this.watchCloselyUntil = Date.now() + CLOSE_WATCH_FOR_MS;
+    logger.info(`Pay plan ${planId}: started ${seconds(Date.now() - tappedAt)} after the tap`);
     await removeButtons();
 
     await payPlanService.update(plan._id, {
@@ -607,6 +646,7 @@ class PayrollChatBot {
     if (!plan) return;
 
     await payrollService.retryPayout(transactionId);
+    this.watchCloselyUntil = Date.now() + CLOSE_WATCH_FOR_MS;
     await telegramClient.removeButtons(chatId, messageId);
     const sent = await telegramClient.sendMessage(chatId, "Trying again…");
     await payPlanService.update(plan._id, {
@@ -647,7 +687,10 @@ class PayrollChatBot {
   /** Reports on plans that are being paid. Reads the database, so a restart loses nothing. */
   async watchPlans() {
     if (this.isWatching) return;
+    const isDue = Date.now() - this.lastWatchAt >= PLAN_WATCH_MS - CLOSE_WATCH_MS / 2;
+    if (!isDue && Date.now() > this.watchCloselyUntil) return;
     this.isWatching = true;
+    this.lastWatchAt = Date.now();
 
     try {
       for (const plan of await payPlanService.recoverStalledStarts()) {
@@ -682,6 +725,7 @@ class PayrollChatBot {
     if (progress.pending > 0) {
       const text = renderProgress(progress);
       if (text !== plan.lastProgress && plan.progressMessageId) {
+        this.watchCloselyUntil = Date.now() + CLOSE_WATCH_FOR_MS;
         await telegramClient.editMessage(plan.chatId, plan.progressMessageId, text);
         await payPlanService.update(plan._id, { lastProgress: text });
       }
@@ -702,6 +746,7 @@ class PayrollChatBot {
       await telegramClient.deleteMessage(plan.chatId, plan.progressMessageId);
     }
     await this.tell(plan.chatId, renderResult(progress), resultButtons(progress));
+    await this.logPaymentTimes(plan).catch(() => undefined);
 
     const paidIds = progress.paid.map((tx) => String(tx.employee._id));
     const newPeople = await payPlanService.newPeopleToOffer(plan, paidIds);
@@ -729,6 +774,29 @@ class PayrollChatBot {
     await payrollChatAgent
       .remember(chatId, words)
       .catch((error) => logger.error(`Payroll chat could not note a message: ${error}`));
+  }
+
+  // Where a payment's time went, from the times each salary already records.
+  private async logPaymentTimes(plan: IPayPlan) {
+    const salaries = await Transaction.find({ transfer: plan.transfer })
+      .select("createdAt updatedAt providerMeta.payoutAttemptedAt providerMeta.completedAt")
+      .lean<
+        {
+          createdAt: Date;
+          updatedAt: Date;
+          providerMeta?: { payoutAttemptedAt?: Date; completedAt?: Date };
+        }[]
+      >();
+    if (salaries.length === 0) return;
+
+    const startedAt = Math.min(...salaries.map((salary) => salary.createdAt.getTime()));
+    const latest = (pick: (salary: (typeof salaries)[number]) => Date | undefined) =>
+      Math.max(...salaries.map((salary) => pick(salary)?.getTime() ?? startedAt));
+    const handedOverAt = latest((salary) => salary.providerMeta?.payoutAttemptedAt);
+    const settledAt = latest((salary) => salary.providerMeta?.completedAt ?? salary.updatedAt);
+    logger.info(
+      `Pay plan ${plan._id}: ${salaries.length} salaries, last one handed to the provider ${seconds(handedOverAt - startedAt)} after the start, last result ${seconds(settledAt - startedAt)}, shown in the chat ${seconds(Date.now() - startedAt)}`
+    );
   }
 
   /** Tells everyone in the chat when money arrives in the balance. */

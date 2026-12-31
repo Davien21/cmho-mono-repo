@@ -2,9 +2,10 @@ import Anthropic from "@anthropic-ai/sdk";
 import { env } from "../../config/env";
 import logger from "../../config/logger";
 import { PAYROLL_TIMEZONE } from "../transactions/transactions.service";
+import { seconds } from "./format";
 import { ChatContext } from "./pay-plan.service";
 import { PayrollChat } from "./payroll-chat.model";
-import { ChatActions, runTool, tools } from "./payroll-chat.tools";
+import { cardSaysItAll, ChatActions, runTool, tools } from "./payroll-chat.tools";
 
 // Measured on typed, handwritten and mixed pay lists against Claude Sonnet 5.6 and three Gemini
 // models: every field read correctly, in two to three seconds a list, at the lowest price.
@@ -181,14 +182,21 @@ class PayrollChatAgent {
 
     const startedAt = Date.now();
     const toolResults: string[] = [];
+    const modelTimes: string[] = [];
+    const toolTimes: string[] = [];
+    let cachedTokens = 0;
+    let endedOnCard = false;
     let answer = "";
     let steps = 0;
 
     while (steps < MAX_STEPS) {
       steps++;
       let response: Anthropic.Message;
+      const askedAt = Date.now();
       try {
         response = await this.ask(messages, input.userName?.trim() || "the user");
+        modelTimes.push(seconds(Date.now() - askedAt));
+        cachedTokens += response.usage.cache_read_input_tokens ?? 0;
       } catch (error) {
         if (!planWasShown) throw error;
         // The plan and its button are already in the chat, so the turn ends on them.
@@ -210,15 +218,13 @@ class PayrollChatAgent {
       }
 
       const results: Anthropic.ToolResultBlockParam[] = [];
-      for (const block of response.content) {
-        if (block.type !== "tool_use") continue;
+      const calls = response.content.filter((block) => block.type === "tool_use");
+      for (const block of calls) {
+        const input = (block.input ?? {}) as Record<string, unknown>;
+        const calledAt = Date.now();
         try {
-          const result = await runTool(
-            block.name,
-            (block.input ?? {}) as Record<string, unknown>,
-            context,
-            watchedActions
-          );
+          const result = await runTool(block.name, input, context, watchedActions);
+          endedOnCard = calls.length === 1 && cardSaysItAll(block.name, input, result);
           const content = JSON.stringify(result);
           toolResults.push(content);
           results.push({ type: "tool_result", tool_use_id: block.id, content });
@@ -238,8 +244,17 @@ class PayrollChatAgent {
             is_error: true,
           });
         }
+        toolTimes.push(`${block.name} ${seconds(Date.now() - calledAt)}`);
       }
       messages.push({ role: "user", content: results });
+
+      // The card already says everything, so the turn ends here instead of asking the model
+      // for a reply that would be "-".
+      if (endedOnCard) {
+        answer = "-";
+        messages.push({ role: "assistant", content: answer });
+        break;
+      }
     }
 
     if (planWasShown && quotesUnknownAmount(answer, toolResults)) {
@@ -263,7 +278,7 @@ class PayrollChatAgent {
       { $set: { messages: forStorage(messages) } }
     );
     logger.info(
-      `Payroll chat turn: ${steps} model calls, ${((Date.now() - startedAt) / 1000).toFixed(1)}s`
+      `Payroll chat turn: ${modelTimes.length} model calls, ${seconds(Date.now() - startedAt)} (model ${modelTimes.join(" + ") || "none"}; tools ${toolTimes.join(", ") || "none"}; ${cachedTokens} tokens read from cache${endedOnCard ? "; ended on the card" : ""})`
     );
 
     if (hasNothingToAdd && (planWasShown || cardWasShown)) return "";

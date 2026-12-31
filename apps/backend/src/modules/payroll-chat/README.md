@@ -59,6 +59,22 @@ list. A different bank account for someone on record replaces the one on record,
 on the card. People paid from a list get a placeholder email (`payroll+<id>@cmho.xyz`) when none
 is given, because Bachs needs one to open an account.
 
+## What keeps replies quick
+
+- Typed text and voice notes are worked on half a second after they arrive. Photos and files
+  wait 1.2 seconds, because an album comes as several messages.
+- The balance is asked for as soon as a message arrives (`balance.ts`), so it is ready by the
+  time a plan needs it.
+- Bank accounts on a list are confirmed side by side, spaced by the provider client.
+- A plan tool is told whether the model has anything to add (`nothing_to_add`). When it has
+  not and the result holds no warning, the turn ends on the card without another model call.
+- A voice note's words reach the model with the staff names beside them, so a misheard name
+  is matched without a lookup.
+- While a payment is under way its result is looked for every second.
+
+Each reply logs where its time went (`Payroll chat reply`, `Payroll chat turn`), and each
+finished payment logs its stages (`Pay plan … salaries`).
+
 ## Files
 
 | File                      | What it does                                                    |
@@ -72,3 +88,4 @@ is given, because Bachs needs one to open an account.
 | `plan-pdf.ts`             | The PDF table sent for plans of more than five people.          |
 | `staff-change.service.ts` | Adding, changing and removing staff, applied on a Confirm tap.  |
 | `voice.ts`                | Writing down voice notes.                                       |
+| `balance.ts`              | The balance, asked for early and reused within one reply.       |

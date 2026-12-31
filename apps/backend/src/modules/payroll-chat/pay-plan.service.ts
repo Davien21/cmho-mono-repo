@@ -19,6 +19,7 @@ import payrollService, {
 } from "../transfers/payroll.service";
 import { Transfer } from "../transfers/transfers.model";
 import { resolveWrittenAmounts } from "./amount-units";
+import { freshBalance } from "./balance";
 import { naira } from "./format";
 import { matchBank, matchEmployee, isSameName, namesOverlap } from "./matching";
 import {
@@ -120,7 +121,7 @@ class PayPlanService {
     const lines = payableLines(plan);
     const salariesKobo = lines.reduce((sum, line) => sum + line.amountKobo, 0);
     const chargesKobo = PAYOUT_FEE_KOBO * lines.length;
-    const { availableKobo } = await payrollService.getPayrollBalance();
+    const { availableKobo } = await freshBalance();
     const totalKobo = salariesKobo + chargesKobo;
 
     return {
@@ -208,6 +209,10 @@ class PayPlanService {
     const byId = new Map(employees.map((e) => [String(e._id), e]));
     const seen = new Set<string>();
     const lines: IPayPlanLine[] = [];
+    // Fetched once here, or every bank check below would ask for the list at the same time.
+    if (listed.some((person) => person.accountNumber)) {
+      await banksService.getNigerianBanks().catch(() => undefined);
+    }
 
     const matches = listed.map((person) => {
       const known = person.employeeId ? byId.get(person.employeeId) : null;
@@ -234,7 +239,10 @@ class PayPlanService {
       match: matches[index],
     }));
 
-    for (const person of people) {
+    // Each row runs up to its bank check before the next row starts, so the order of the lines
+    // and the check for repeats are as if they ran one by one. The bank checks themselves then
+    // overlap, spaced by the provider client, instead of each waiting for the one before.
+    const buildLine = async (person: (typeof people)[number]) => {
       const label = person.name || `Account ${person.accountNumber ?? "with no name"}`;
       const line: IPayPlanLine = {
         listedName: label,
@@ -270,7 +278,7 @@ class PayPlanService {
       if (match.kind === "unclear") {
         const names = match.candidates.map((e) => e.name).join(", ");
         block(`More than one person matches: ${names}. Say which one.`);
-        continue;
+        return;
       }
 
       const employee = match.kind === "found" ? match.employee : null;
@@ -286,7 +294,7 @@ class PayPlanService {
 
       if (!employee && !person.name && !person.accountNumber) {
         block("No name and no account number");
-        continue;
+        return;
       }
 
       const key = employee
@@ -294,7 +302,7 @@ class PayPlanService {
         : `${nameKey(person.name)}:${person.accountNumber ?? ""}`;
       if (seen.has(key)) {
         block("Listed twice");
-        continue;
+        return;
       }
       seen.add(key);
 
@@ -332,7 +340,7 @@ class PayPlanService {
         );
       }
 
-      if (!employee) continue;
+      if (!employee) return;
 
       const id = String(employee._id);
       if (unfinishedIds.has(id)) {
@@ -342,7 +350,9 @@ class PayPlanService {
       if (paidToday.get(id) === line.amountKobo) {
         line.notes.push(`⚠️ Already paid ${naira(line.amountKobo)} today`);
       }
-    }
+    };
+
+    await Promise.all(people.map(buildLine));
 
     return lines;
   }

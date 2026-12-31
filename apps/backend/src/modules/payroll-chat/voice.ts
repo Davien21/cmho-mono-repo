@@ -23,13 +23,16 @@ class VoiceNotes {
     return this.client;
   }
 
-  /** The words of a voice note. Staff names are given as hints so they come out spelled right. */
-  async transcribe(audio: Buffer, mimeType: string): Promise<string> {
+  async staffNames(): Promise<string> {
     const staff = await Employee.find({ isDeleted: { $ne: true } })
       .select("name")
       .limit(MAX_NAME_HINTS)
       .lean();
-    const names = staff.map((employee) => employee.name).join(", ");
+    return staff.map((employee) => employee.name).join(", ");
+  }
+
+  /** The words of a voice note. Staff names are given as hints so they come out spelled right. */
+  async transcribe(audio: Buffer, mimeType: string, names: string): Promise<string> {
     const instruction = `Write down exactly what is said in this voice note, in English. Give only the words, nothing else. It is someone telling an assistant who to pay at a hospital in Nigeria: amounts are in naira, and Nigerian banks may be named.${
       names
         ? ` These people may be mentioned; when one of them is the name being said, spell it as it is here: ${names}.`

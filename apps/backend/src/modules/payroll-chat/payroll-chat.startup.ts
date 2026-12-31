@@ -2,11 +2,10 @@ import bachsClient from "../../lib/bachs";
 import { env } from "../../config/env";
 import logger from "../../config/logger";
 import payrollChatAgent from "./payroll-chat.agent";
-import payrollChatBot from "./payroll-chat.bot";
+import payrollChatBot, { CLOSE_WATCH_MS } from "./payroll-chat.bot";
 import pinService from "./pin.service";
 import telegramClient from "./telegram.client";
 
-const PLAN_WATCH_MS = 4000;
 const BALANCE_WATCH_MS = 60 * 1000;
 const POLL_RETRY_MS = 5000;
 
@@ -81,7 +80,7 @@ export function startPayrollChat() {
     payrollChatBot
       .watchPlans()
       .catch((error) => logger.error(`Payroll chat plan watch: ${error}`));
-  }, PLAN_WATCH_MS);
+  }, CLOSE_WATCH_MS);
   setInterval(() => {
     payrollChatBot
       .watchBalance()

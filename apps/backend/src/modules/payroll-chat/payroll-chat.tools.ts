@@ -13,7 +13,7 @@ import {
   ITransaction,
   TransactionStatus,
 } from "../transactions/transactions.types";
-import payrollService from "../transfers/payroll.service";
+import { freshBalance } from "./balance";
 import { matchEmployee, nameTokens } from "./matching";
 import { IPayPlan, payableLines } from "./pay-plan.model";
 import payPlanService, {
@@ -41,6 +41,13 @@ type Args = Record<string, any>;
 const MONTH = {
   type: "string",
   description: "A month as YYYY-MM, e.g. 2026-11.",
+} as const;
+
+// Lets a turn end on the card without one more model call that would only say "-".
+const NOTHING_TO_ADD = {
+  type: "boolean",
+  description:
+    "True only when this card is the whole answer: it covers everything the user asked for, and you have nothing else to look up, answer or ask. The turn then ends on the card, unless the result holds something they must be told.",
 } as const;
 
 export const tools: Anthropic.Tool[] = [
@@ -100,8 +107,9 @@ export const tools: Anthropic.Tool[] = [
             required: ["action", "name"],
           },
         },
+        nothing_to_add: NOTHING_TO_ADD,
       },
-      required: ["changes"],
+      required: ["changes", "nothing_to_add"],
     },
   },
   {
@@ -160,15 +168,20 @@ export const tools: Anthropic.Tool[] = [
           description:
             "Your reading of the list: true when it writes amounts in thousands of naira, so 50 means ₦50,000. The system checks this against salaries on record and may decide differently for a row; the plan it returns shows the amounts it settled on.",
         },
+        nothing_to_add: NOTHING_TO_ADD,
       },
-      required: ["people", "amounts_in_thousands"],
+      required: ["people", "amounts_in_thousands", "nothing_to_add"],
     },
   },
   {
     name: "draft_from_month",
     description:
       "Makes a pay plan that pays everyone exactly what they were paid in an earlier month, and shows it with a Pay button. Without `month` it uses last month.",
-    input_schema: { type: "object", properties: { month: MONTH } },
+    input_schema: {
+      type: "object",
+      properties: { month: MONTH, nothing_to_add: NOTHING_TO_ADD },
+      required: ["nothing_to_add"],
+    },
   },
   {
     name: "narrow_plan",
@@ -183,8 +196,9 @@ export const tools: Anthropic.Tool[] = [
         first_n: { type: "integer" },
         only_names: { type: "array", items: { type: "string" } },
         exclude_names: { type: "array", items: { type: "string" } },
+        nothing_to_add: NOTHING_TO_ADD,
       },
-      required: ["plan_id"],
+      required: ["plan_id", "nothing_to_add"],
     },
   },
   {
@@ -240,7 +254,7 @@ const summarisePlan = (plan: IPayPlan, totals: PlanTotals) => {
 const getOverview = async () => {
   const mode = bachsClient.mode;
   const [balance, stats, unfinished, months] = await Promise.all([
-    payrollService.getPayrollBalance(),
+    freshBalance(),
     employeeService.getEmployeeStats(),
     transactionsService.getUnfinishedPayments(mode),
     transactionsService.getMonthlySummary(),
@@ -461,6 +475,29 @@ const showPlan = async (args: Args, context: ChatContext, actions: ChatActions) 
     showFullBank: Boolean(args.full_bank_details),
   });
   return { ...summarisePlan(plan, totals), status: plan.status };
+};
+
+const isEmpty = (value: unknown) => !Array.isArray(value) || value.length === 0;
+
+/**
+ * True when a card went out and nothing in the result needs words from the model: no warning
+ * and nobody left out. A shortfall is on the card already.
+ */
+export const cardSaysItAll = (
+  name: string,
+  args: Args,
+  result: Record<string, unknown>
+) => {
+  if (args.nothing_to_add !== true || result.shown_to_user !== true) return false;
+  if (name === "propose_staff_changes") {
+    return isEmpty(result.cannot_do) && isEmpty(result.notes);
+  }
+  if (!["draft_pay_run", "draft_from_month", "narrow_plan"].includes(name)) return false;
+  return (
+    isEmpty(result.cannot_pay) &&
+    isEmpty(result.warnings) &&
+    !result.left_out_because_removed_from_employees
+  );
 };
 
 export const runTool = async (
