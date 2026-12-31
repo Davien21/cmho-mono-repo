@@ -65,6 +65,19 @@ export const tools: Anthropic.Tool[] = [
     },
   },
   {
+    name: "check_account",
+    description:
+      "Asks the bank whose name is on an account. Use it to answer who an account belongs to, or to check details before putting someone on a plan.",
+    input_schema: {
+      type: "object",
+      properties: {
+        bank_name: { type: "string" },
+        account_number: { type: "string", description: "The 10 digits." },
+      },
+      required: ["bank_name", "account_number"],
+    },
+  },
+  {
     name: "draft_pay_run",
     description:
       "Makes a pay plan from the people, account details and amounts the user sent, and shows it to them with a Pay button. Sends no money. Include every person. People it cannot pay come back in cannot_pay with the reason.",
@@ -362,6 +375,17 @@ export const runTool = async (
       return listEmployees(args);
     case "get_payments":
       return getPayments(args);
+    case "check_account": {
+      const bank = await payPlanService.confirmAccount(
+        String(args.bank_name ?? ""),
+        String(args.account_number ?? "").replace(/\D/g, "")
+      );
+      return {
+        bank: bank.bank_name,
+        account_number: bank.account_number,
+        name_on_account: bank.account_name,
+      };
+    }
     case "draft_pay_run":
       return draftPayRun(args, context, actions);
     case "draft_from_month":

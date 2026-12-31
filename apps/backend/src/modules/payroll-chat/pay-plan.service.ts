@@ -159,6 +159,18 @@ class PayPlanService {
     }
   }
 
+  /** The name the bank holds for an account, for answering "whose account is this?". */
+  async confirmAccount(bankName: string, accountNumber: string) {
+    const resolved = await this.resolveListedBank({
+      name: "",
+      amountKobo: 0,
+      bankName,
+      accountNumber,
+    });
+    if ("problem" in resolved) throw new BadRequestError(resolved.problem);
+    return resolved.bank;
+  }
+
   private async buildLines(
     listed: ListedPerson[],
     readerSaysThousands = false
