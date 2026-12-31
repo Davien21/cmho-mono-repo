@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import bachsClient from "../../lib/bachs";
 import { env } from "../../config/env";
 import logger from "../../config/logger";
@@ -11,6 +12,7 @@ import payPlanService from "./pay-plan.service";
 import payrollChatAgent, { canRead, UserFile } from "./payroll-chat.agent";
 import {
   PayrollChat,
+  PayrollChatInbox,
   PayrollChatMember,
   PayrollChatState,
 } from "./payroll-chat.model";
@@ -66,6 +68,11 @@ const QUIET_AFTER_RETURN_MS = 2 * 60 * 1000;
 const RESULT_CHECK_MS = 8000;
 
 const HELD_WHILE_LOCKED = 10;
+// A message kept from before a restart is answered if it is this fresh. Past that the person
+// has moved on, and is told to send it again instead.
+const ANSWER_AFTER_RESTART_WITHIN_MS = 15 * 60 * 1000;
+const THIS_SERVER = crypto.randomUUID();
+const MONGO_DUPLICATE_KEY = 11000;
 const STRANGER_REPLY_GAP_MS = 60 * 1000;
 const TAP_REMEMBERED_MS = 10 * 60 * 1000;
 // Telegram refuses a message of more than 4096 characters.
@@ -184,6 +191,7 @@ const cannotOpen = (mimeType: string) => {
 class PayrollChatBot {
   private queues = new Map<number, Promise<void>>();
   private gates = new Map<number, Promise<void>>();
+  private arrivals = new Map<number, Promise<boolean>>();
   private turnedAwayAt = new Map<number, number>();
   private tappedWhileLockedAt = new Map<number, number>();
   private gathering = new Map<
@@ -203,6 +211,105 @@ class PayrollChatBot {
 
   get hasAllowedUsers() {
     return allowedUserIds().size > 0 || allowedPhones().size > 0;
+  }
+
+  /**
+   * Takes an update from Telegram. Resolves once a message is safely kept, before any work on
+   * it starts, so Telegram is told "received" only for what a restart can no longer lose.
+   */
+  async receive(update: TelegramUpdate) {
+    const message = update.message;
+    if (message?.chat.type === "private" && message.from?.id) {
+      const chatId = message.chat.id;
+      // What looks like a PIN is never written down anywhere.
+      const isKept =
+        !message.contact && !PIN_PATTERN.test((message.text ?? "").trim());
+      // In turn for each chat, so two messages sent together are worked on in the order sent.
+      const arrival = (this.arrivals.get(chatId) ?? Promise.resolve(true))
+        .catch(() => true)
+        .then(() => (isKept ? this.keep(message) : true));
+      this.arrivals.set(chatId, arrival);
+      void arrival
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.arrivals.get(chatId) === arrival) this.arrivals.delete(chatId);
+        });
+      // False when Telegram sent the same message a second time.
+      if (!(await arrival)) return;
+    }
+    this.handleUpdate(update);
+  }
+
+  private async keep(message: TelegramMessage) {
+    try {
+      await PayrollChatInbox.create({
+        chatId: message.chat.id,
+        messageId: message.message_id,
+        message,
+        heldBy: THIS_SERVER,
+        receivedAt: new Date(),
+      });
+      return true;
+    } catch (error) {
+      if ((error as { code?: number }).code === MONGO_DUPLICATE_KEY) return false;
+      throw error;
+    }
+  }
+
+  /** These messages have been dealt with and need not survive a restart any more. */
+  private settle(messages: TelegramMessage[]) {
+    if (messages.length === 0) return;
+    void PayrollChatInbox.deleteMany({
+      chatId: messages[0].chat.id,
+      messageId: { $in: messages.map((message) => message.message_id) },
+    }).catch((error) => logger.error(`Payroll chat could not clear its inbox: ${error}`));
+  }
+
+  /**
+   * Picks up what an earlier server process had received and not finished: messages still
+   * being gathered, held for a PIN, or in the middle of being answered when it stopped.
+   */
+  async resumeInbox() {
+    const left = await PayrollChatInbox.find({ heldBy: { $ne: THIS_SERVER } })
+      .sort({ receivedAt: 1, messageId: 1 })
+      .lean();
+    const apologisedTo = new Set<number>();
+    let resumed = 0;
+
+    for (const kept of left) {
+      // Claimed first, so a second pass or another server does not take it too.
+      const claimed = await PayrollChatInbox.updateOne(
+        { _id: kept._id, heldBy: kept.heldBy },
+        { $set: { heldBy: THIS_SERVER } }
+      );
+      if (claimed.modifiedCount === 0) continue;
+
+      const message = kept.message as TelegramMessage;
+      const isFresh =
+        Date.now() - kept.receivedAt.getTime() < ANSWER_AFTER_RESTART_WITHIN_MS;
+      if (isFresh) {
+        this.onMessage(message, true);
+        resumed++;
+        continue;
+      }
+
+      await PayrollChatInbox.deleteOne({ _id: kept._id });
+      const userId = message.from?.id;
+      if (!userId || apologisedTo.has(kept.chatId) || !(await isAllowed(userId))) continue;
+      apologisedTo.add(kept.chatId);
+      await telegramClient
+        .sendMessage(
+          kept.chatId,
+          "Sorry, I was restarted before I could answer your last message. Please send it again."
+        )
+        .catch(() => undefined);
+    }
+
+    if (left.length > 0) {
+      logger.info(
+        `Payroll chat picked up ${resumed} unanswered messages after a restart and asked ${apologisedTo.size} people to send theirs again`
+      );
+    }
   }
 
   handleUpdate(update: TelegramUpdate) {
@@ -235,7 +342,7 @@ class PayrollChatBot {
     this.queues.set(chatId, next);
   }
 
-  private onMessage(message: TelegramMessage) {
+  private onMessage(message: TelegramMessage, isAfterRestart = false) {
     const chatId = message.chat.id;
     const userId = message.from?.id;
     if (message.chat.type !== "private" || !userId) return;
@@ -244,8 +351,13 @@ class PayrollChatBot {
     // guess by guess.
     const next = (this.gates.get(chatId) ?? Promise.resolve())
       .then(async () => {
-        if (!(await this.admit(message, userId)) || message.contact) return;
-        if (await this.passPin(message, userId)) this.gather(chatId, userId, message);
+        if (!(await this.admit(message, userId)) || message.contact) {
+          this.settle([message]);
+        } else if (await this.passPin(message, userId, isAfterRestart)) {
+          this.gather(chatId, userId, message);
+        } else if (!this.heldWhileLocked.get(chatId)?.includes(message)) {
+          this.settle([message]);
+        }
       })
       .catch((error) => logger.error(`Payroll chat ${chatId}: ${error}`))
       .finally(() => {
@@ -326,7 +438,11 @@ class PayrollChatBot {
    * handled once the PIN is in, so nobody has to send a list twice. A message that is a PIN
    * is deleted from the chat and never reaches the model.
    */
-  private async passPin(message: TelegramMessage, userId: number) {
+  private async passPin(
+    message: TelegramMessage,
+    userId: number,
+    isAfterRestart = false
+  ) {
     const chatId = message.chat.id;
     const status = await pinService.status(userId);
     const text = (message.text ?? "").trim();
@@ -344,10 +460,15 @@ class PayrollChatBot {
     }
 
     const name = nameOf(message);
-    const say = (words: string) => telegramClient.sendMessage(chatId, words);
+    // The PIN was already asked for before the restart: the message goes back to waiting
+    // for it without asking twice.
+    const say = async (words: string) => {
+      if (!isAfterRestart) await telegramClient.sendMessage(chatId, words);
+    };
     const hold = () => {
-      const held = this.heldWhileLocked.get(chatId) ?? [];
-      this.heldWhileLocked.set(chatId, [...held, message].slice(-HELD_WHILE_LOCKED));
+      const held = [...(this.heldWhileLocked.get(chatId) ?? []), message];
+      this.settle(held.slice(0, -HELD_WHILE_LOCKED));
+      this.heldWhileLocked.set(chatId, held.slice(-HELD_WHILE_LOCKED));
     };
 
     if (!pin && FORGOT_PIN.test(text) && (status === "locked" || status === "blocked")) {
@@ -427,9 +548,9 @@ class PayrollChatBot {
 
   /** Hands on what was waiting for the PIN. True when something real was waiting. */
   private releaseHeld(chatId: number, userId: number) {
-    const held = (this.heldWhileLocked.get(chatId) ?? []).filter(
-      (message) => !isJustHello(message)
-    );
+    const waiting = this.heldWhileLocked.get(chatId) ?? [];
+    const held = waiting.filter((message) => !isJustHello(message));
+    this.settle(waiting.filter(isJustHello));
     this.heldWhileLocked.delete(chatId);
     held.forEach((message) => this.gather(chatId, userId, message));
     return held.length > 0;
@@ -452,7 +573,11 @@ class PayrollChatBot {
     const timer = setTimeout(
       () => {
         this.gathering.delete(chatId);
-        this.enqueue(chatId, () => this.onRequest(chatId, userId, messages, receivedAt));
+        this.enqueue(chatId, () =>
+          this.onRequest(chatId, userId, messages, receivedAt).finally(() =>
+            this.settle(messages)
+          )
+        );
       },
       hasFiles ? GATHER_FILES_MS : GATHER_MS
     );

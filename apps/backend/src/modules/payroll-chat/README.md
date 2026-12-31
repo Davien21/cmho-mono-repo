@@ -38,6 +38,15 @@ development it asks Telegram for messages instead, because Telegram cannot reach
 **Use a separate test bot in development**: asking for messages removes the bot's webhook, which
 would silence a production bot that shares the token.
 
+## Messages and restarts
+
+A message is saved (`PayrollChatInbox`) before Telegram is told it arrived, and removed once it
+has been answered. A server that starts finds what the one before it left: a message still being
+gathered, held for a PIN or half answered is picked up and answered, and one more than fifteen
+minutes old gets "please send it again" instead. If a message cannot be saved, the webhook
+answers 500 and Telegram sends it again. Button taps are not saved: each is answered at once and
+is safe to tap again. Nothing that looks like a PIN is ever saved.
+
 ## How money stays safe
 
 - The model never moves money. Its tools only read and draft. `pay-plan.service.ts` `start` is

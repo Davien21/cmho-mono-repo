@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import express, { Request, Response } from "express";
 import { env } from "../../config/env";
+import logger from "../../config/logger";
 import payrollChatBot from "./payroll-chat.bot";
 
 const router = express.Router();
@@ -17,22 +18,31 @@ const isFromTelegram = (req: Request) => {
  * @desc Messages and button taps from the payroll chat
  * @access Public (verified by Telegram's secret header)
  */
-router.post("/webhooks/telegram", (req: Request, res: Response) => {
+router.post("/webhooks/telegram", async (req: Request, res: Response) => {
   if (!isFromTelegram(req)) {
     res.sendStatus(401);
     return;
   }
 
-  // Answered before the work starts: Telegram resends an update it thinks was not received.
-  res.sendStatus(200);
-
+  let update;
   try {
-    const update = Buffer.isBuffer(req.body)
+    update = Buffer.isBuffer(req.body)
       ? JSON.parse(req.body.toString("utf8"))
       : req.body;
-    payrollChatBot.handleUpdate(update);
   } catch {
-    // A body that is not JSON cannot be a Telegram update.
+    // A body that is not JSON cannot be a Telegram update, and is not worth a resend.
+    res.sendStatus(200);
+    return;
+  }
+
+  // Answered once the message is safely kept and before the work on it starts. If it could
+  // not be kept, Telegram is told so and sends it again.
+  try {
+    await payrollChatBot.receive(update);
+    res.sendStatus(200);
+  } catch (error) {
+    logger.error(`Payroll chat could not keep a message: ${error}`);
+    res.sendStatus(500);
   }
 });
 
