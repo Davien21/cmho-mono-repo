@@ -29,6 +29,7 @@ export interface TelegramMessage {
   document?: TelegramFileRef;
   voice?: TelegramFileRef;
   audio?: TelegramFileRef;
+  contact?: { phone_number: string; user_id?: number };
 }
 
 export interface TelegramUpdate {
@@ -45,6 +46,9 @@ export interface TelegramUpdate {
 interface SendOptions {
   html?: boolean;
   buttons?: InlineKeyboard;
+  /** Shows one button that sends the person's own phone number to the bot. */
+  askForPhone?: string;
+  removeKeyboard?: boolean;
 }
 
 class TelegramClient {
@@ -84,6 +88,16 @@ class TelegramClient {
       ...(options.buttons
         ? { reply_markup: { inline_keyboard: options.buttons } }
         : {}),
+      ...(options.askForPhone
+        ? {
+            reply_markup: {
+              keyboard: [[{ text: options.askForPhone, request_contact: true }]],
+              resize_keyboard: true,
+              one_time_keyboard: true,
+            },
+          }
+        : {}),
+      ...(options.removeKeyboard ? { reply_markup: { remove_keyboard: true } } : {}),
       link_preview_options: { is_disabled: true },
     });
   }

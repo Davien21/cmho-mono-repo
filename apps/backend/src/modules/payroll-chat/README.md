@@ -9,7 +9,8 @@ shows a plan, and money moves only when they tap the Pay button under it.
 | Variable                    | Purpose                                                           |
 | --------------------------- | ----------------------------------------------------------------- |
 | `TELEGRAM_BOT_TOKEN`        | The bot's token from BotFather. Without it the chat is off.       |
-| `TELEGRAM_ALLOWED_USER_IDS` | Telegram user ids that may use the chat, separated by commas.     |
+| `TELEGRAM_ALLOWED_PHONES`   | Phone numbers that may use the chat, separated by commas.         |
+| `TELEGRAM_ALLOWED_USER_IDS` | Telegram user ids that may use the chat without sharing a number. |
 | `TELEGRAM_WEBHOOK_SECRET`   | Production only: any long random string. Telegram sends it back.  |
 | `ANTHROPIC_API_KEY`         | Key for the Claude model that reads lists and runs the chat.      |
 | `PAYROLL_CHAT_MODEL`        | Optional Claude model id. Default is `claude-haiku-5-5`.          |
@@ -17,8 +18,9 @@ shows a plan, and money moves only when they tap the Pay button under it.
 It also needs `BACHS_API_KEY`, which the API already uses. Voice notes are written down with
 `GEMINI_API_KEY` (Claude does not take audio); without it the bot asks for typed text.
 
-Someone who is not on the list is told their own id when they write to the bot, so adding a
-person is: they message the bot, they send you the number, you add it to the variable.
+Someone new is asked to tap "Share my number". Telegram sends the bot their own number, and they
+are let in only if it is in `TELEGRAM_ALLOWED_PHONES`. Taking a number off the list locks that
+person out again.
 
 In production the API registers `/api/v1/webhooks/telegram` with Telegram at start-up. In
 development it asks Telegram for messages instead, because Telegram cannot reach a laptop.

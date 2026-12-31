@@ -36,3 +36,24 @@ export const PayrollChatState = model<IPayrollChatState>(
   "PayrollChatState",
   payrollChatStateSchema
 );
+
+/** A person let in because the phone number they shared is on the allowed list. */
+interface IPayrollChatMember {
+  userId: number;
+  phone: string;
+  name?: string;
+}
+
+const payrollChatMemberSchema = new Schema<IPayrollChatMember>(
+  {
+    userId: { type: Number, required: true, unique: true },
+    phone: { type: String, required: true },
+    name: { type: String },
+  },
+  { timestamps: true }
+);
+
+export const PayrollChatMember = model<IPayrollChatMember>(
+  "PayrollChatMember",
+  payrollChatMemberSchema
+);

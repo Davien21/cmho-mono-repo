@@ -6,7 +6,11 @@ import payrollService from "../transfers/payroll.service";
 import { IPayPlan, PayPlan, PayPlanStatus } from "./pay-plan.model";
 import payPlanService from "./pay-plan.service";
 import payrollChatAgent, { canRead, UserFile } from "./payroll-chat.agent";
-import { PayrollChat, PayrollChatState } from "./payroll-chat.model";
+import {
+  PayrollChat,
+  PayrollChatMember,
+  PayrollChatState,
+} from "./payroll-chat.model";
 import { ChatActions } from "./payroll-chat.tools";
 import { naira, people } from "./format";
 import staffChangeService from "./staff-change.service";
@@ -48,6 +52,27 @@ const allowedUserIds = () =>
       .filter((id) => Number.isSafeInteger(id) && id > 0)
   );
 
+// 0701… and +234 701… are the same Nigerian number.
+const normalisePhone = (phone: string) => {
+  const digits = phone.replace(/\D/g, "");
+  return digits.length === 11 && digits.startsWith("0") ? `234${digits.slice(1)}` : digits;
+};
+
+const allowedPhones = () =>
+  new Set(
+    (env.TELEGRAM_ALLOWED_PHONES ?? "")
+      .split(",")
+      .map(normalisePhone)
+      .filter((phone) => phone.length >= 10)
+  );
+
+/** Allowed by Telegram id, or by a shared phone number that is still on the list. */
+const isAllowed = async (userId: number) => {
+  if (allowedUserIds().has(userId)) return true;
+  const member = await PayrollChatMember.findOne({ userId }).select("phone").lean();
+  return Boolean(member && allowedPhones().has(member.phone));
+};
+
 const messageOf = (error: unknown) =>
   (error as { isOperational?: boolean }).isOperational
     ? (error as Error).message
@@ -64,7 +89,7 @@ class PayrollChatBot {
   private isWatching = false;
 
   get hasAllowedUsers() {
-    return allowedUserIds().size > 0;
+    return allowedUserIds().size > 0 || allowedPhones().size > 0;
   }
 
   handleUpdate(update: TelegramUpdate) {
@@ -95,17 +120,50 @@ class PayrollChatBot {
     const userId = message.from?.id;
     if (message.chat.type !== "private" || !userId) return;
 
-    if (!allowedUserIds().has(userId)) {
-      logger.info(`Payroll chat turned away Telegram user ${userId}`);
-      void telegramClient
-        .sendMessage(
-          chatId,
-          `This chat is private. To be let in, give this number to the person who manages it: ${userId}`
-        )
-        .catch(() => undefined);
-      return;
+    this.admit(message, userId)
+      .then((isIn) => {
+        if (isIn && !message.contact) this.gather(chatId, userId, message);
+      })
+      .catch((error) => logger.error(`Payroll chat ${chatId}: ${error}`));
+  }
+
+  // People get in by sharing their own phone number, which Telegram vouches for. A typed
+  // number proves nothing, so only the share button counts.
+  private async admit(message: TelegramMessage, userId: number) {
+    const chatId = message.chat.id;
+    if (await isAllowed(userId)) return true;
+
+    const contact = message.contact;
+    if (contact && contact.user_id === userId) {
+      const phone = normalisePhone(contact.phone_number);
+      if (allowedPhones().has(phone)) {
+        await PayrollChatMember.updateOne(
+          { userId },
+          { $set: { phone, name: message.from?.first_name } },
+          { upsert: true }
+        );
+        logger.info(`Payroll chat let in Telegram user ${userId} by phone`);
+        await telegramClient.sendMessage(chatId, `You are in. ${WELCOME}`, {
+          removeKeyboard: true,
+        });
+        return false;
+      }
     }
 
+    logger.info(`Payroll chat turned away Telegram user ${userId}`);
+    await telegramClient
+      .sendMessage(
+        chatId,
+        contact
+          ? "That number is not allowed to use this chat."
+          : "This chat is private. Share your phone number to check whether you are allowed in.",
+        contact ? { removeKeyboard: true } : { askForPhone: "Share my number" }
+      )
+      .catch(() => undefined);
+    return false;
+  }
+
+  private gather(chatId: number, userId: number, message: TelegramMessage) {
     const pending = this.gathering.get(chatId);
     if (pending) clearTimeout(pending.timer);
     const messages = [...(pending?.messages ?? []), message];
@@ -296,7 +354,7 @@ class PayrollChatBot {
     data: string,
     message: TelegramMessage
   ) {
-    if (!allowedUserIds().has(userId)) {
+    if (!(await isAllowed(userId))) {
       await telegramClient.answerCallback(callbackId, "This chat is private.");
       return;
     }
@@ -515,9 +573,9 @@ class PayrollChatBot {
       (await payPlanService.payingPlans()).length > 0;
     if (isOwnDoing) return;
 
-    const allowed = allowedUserIds();
     const chats = await PayrollChat.find().select("chatId userId").lean();
-    for (const chat of chats.filter((c) => allowed.has(c.userId))) {
+    for (const chat of chats) {
+      if (!(await isAllowed(chat.userId))) continue;
       await telegramClient
         .sendMessage(
           chat.chatId,
