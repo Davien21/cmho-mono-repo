@@ -46,6 +46,8 @@ export interface ChatActions {
   showStaffChange(change: IStaffChange, replacedCards: number[]): Promise<boolean>;
   /** Shows each scheduled payment of this chat with its Cancel button. */
   showScheduled(plans: IPayPlan[]): Promise<void>;
+  /** Asks the user, with a button, whether to move a scheduled payment to another time. */
+  askToMove(plan: IPayPlan, to: Date): Promise<void>;
   /** Sends the user a file, such as a report, with a line of text under it. */
   sendFile(file: { name: string; data: Buffer }, caption: string): Promise<void>;
 }
@@ -56,6 +58,13 @@ const SEND_AT = {
   type: "string",
   description:
     "Only when they ask for it to be sent later: the date and time in Lagos as YYYY-MM-DDTHH:MM, worked out from the time given with their message. A day with no time means 09:00. Leave out to send as soon as they tap.",
+} as const;
+
+const REPEAT = {
+  type: "string",
+  enum: ["weekly", "monthly"],
+  description:
+    "Only when they ask for it to be sent again and again: every week or every month. send_at is then the first time it goes out, and it repeats on that weekday or that day of the month, at that time.",
 } as const;
 
 const MONTH = {
@@ -107,8 +116,22 @@ export const tools: Anthropic.Tool[] = [
   {
     name: "show_scheduled",
     description:
-      "The payments that are scheduled to be sent later. Those scheduled from this chat are shown to the user, each with a button to cancel it. Use it when they ask what is scheduled, or want to cancel or change a scheduled payment: only their tap on that button cancels one.",
-    input_schema: { type: "object", properties: {} },
+      "The payments that are scheduled to be sent later, repeating ones included. With show_to_user true, those scheduled from this chat are shown to the user, each with buttons to cancel it, or to skip the next one or stop a repeating one: use that when they ask what is scheduled or want to cancel, skip or stop one. Only their tap does it. With show_to_user false nothing is shown: use that when you only need a plan_id, for move_scheduled.",
+    input_schema: {
+      type: "object",
+      properties: { show_to_user: { type: "boolean" } },
+      required: ["show_to_user"],
+    },
+  },
+  {
+    name: "move_scheduled",
+    description:
+      "Asks the user, with a button, whether to move one scheduled payment to another time. Nothing moves until they tap. Take plan_id from show_scheduled.",
+    input_schema: {
+      type: "object",
+      properties: { plan_id: { type: "string" }, send_at: SEND_AT },
+      required: ["plan_id", "send_at"],
+    },
   },
   {
     name: "send_report",
@@ -219,6 +242,7 @@ export const tools: Anthropic.Tool[] = [
             "Your reading of the list: true when it writes amounts in thousands of naira, so 50 means ₦50,000. The system checks this against salaries on record and may decide differently for a row; the plan it returns shows the amounts it settled on.",
         },
         send_at: SEND_AT,
+        repeat: REPEAT,
         nothing_to_add: NOTHING_TO_ADD,
       },
       required: ["people", "amounts_in_thousands", "nothing_to_add"],
@@ -230,7 +254,12 @@ export const tools: Anthropic.Tool[] = [
       "Makes a pay plan that pays each person on the staff list what they were paid in an earlier month, and shows it with a Pay button. Without `month` it uses last month. People paid that month who are not staff are left out.",
     input_schema: {
       type: "object",
-      properties: { month: MONTH, send_at: SEND_AT, nothing_to_add: NOTHING_TO_ADD },
+      properties: {
+        month: MONTH,
+        send_at: SEND_AT,
+        repeat: REPEAT,
+        nothing_to_add: NOTHING_TO_ADD,
+      },
       required: ["nothing_to_add"],
     },
   },
@@ -292,6 +321,7 @@ const summarisePlan = (plan: IPayPlan, totals: ShownPlan) => {
     ...(plan.sendAt
       ? {
           to_be_sent_on: whenText(plan.sendAt),
+          ...(plan.repeat ? { then_repeats: plan.repeat } : {}),
           not_scheduled_yet:
             "It is scheduled only when they tap the Schedule button under the message, and the system then says so itself.",
         }
@@ -581,22 +611,38 @@ const staffReport = async (): Promise<ReportFile> => {
   };
 };
 
-const showScheduled = async (context: ChatContext, actions: ChatActions) => {
+const moveScheduled = async (args: Args, context: ChatContext, actions: ChatActions) => {
+  const to = payPlanService.sendTime(args.send_at);
+  if (!to) throw new BadRequestError("Give the new day and time");
+  const plan = await payPlanService.findForChat(String(args.plan_id), context.chatId);
+  if (plan.status !== "scheduled") throw new BadRequestError("That one is not scheduled");
+  await actions.askToMove(plan, to);
+  return {
+    shown_to_user: true,
+    asked: "The user was asked, with a button, whether to move it. Nothing has moved yet.",
+  };
+};
+
+const showScheduled = async (args: Args, context: ChatContext, actions: ChatActions) => {
   const all = await payPlanService.scheduledPlans();
   const here = all.filter((plan) => plan.chatId === context.chatId);
-  await actions.showScheduled(here);
+  const wasShown = args.show_to_user !== false;
+  if (wasShown) await actions.showScheduled(here);
 
   const describe = (plan: IPayPlan) => {
     const payable = payableLines(plan);
     return {
+      plan_id: String(plan._id),
       to_be_sent_on: plan.sendAt ? whenText(plan.sendAt) : "",
+      ...(plan.repeat ? { repeats: plan.repeat } : {}),
       people: payable.length,
       amount: naira(payable.reduce((sum, line) => sum + line.amountKobo, 0)),
       names: payable.slice(0, 20).map((line) => line.name),
     };
   };
   return {
-    shown_to_user_with_cancel_buttons: here.map(describe),
+    [wasShown ? "shown_to_user_with_cancel_buttons" : "scheduled_from_this_chat"]:
+      here.map(describe),
     scheduled_by_others_from_their_own_chat: all
       .filter((plan) => plan.chatId !== context.chatId)
       .map(describe),
@@ -672,7 +718,7 @@ const draftPayRun = async (args: Args, context: ChatContext, actions: ChatAction
     context,
     people,
     Boolean(args.amounts_in_thousands),
-    payPlanService.sendTime(args.send_at)
+    payPlanService.sendWhen(args.send_at, args.repeat)
   );
   const totals = await actions.showPlan(plan, { replacedCards });
 
@@ -699,7 +745,7 @@ const draftFromMonth = async (args: Args, context: ChatContext, actions: ChatAct
   const { plan, replacedCards, leftOut } = await payPlanService.draftFromMonth(
     context,
     args.month ? String(args.month) : undefined,
-    payPlanService.sendTime(args.send_at)
+    payPlanService.sendWhen(args.send_at, args.repeat)
   );
   const totals = await actions.showPlan(plan, { replacedCards });
   return {
@@ -750,6 +796,7 @@ export const cardSaysItAll = (
   result: Record<string, unknown>
 ) => {
   // Each scheduled payment was shown with its own button, which answers the question.
+  if (name === "move_scheduled") return result.shown_to_user === true;
   if (name === "show_scheduled") {
     return (
       !isEmpty(result.shown_to_user_with_cancel_buttons) &&
@@ -778,7 +825,9 @@ export const runTool = async (
     case "get_payments":
       return getPayments(args);
     case "show_scheduled":
-      return showScheduled(context, actions);
+      return showScheduled(args, context, actions);
+    case "move_scheduled":
+      return moveScheduled(args, context, actions);
     case "send_report":
       return sendReport(args, actions);
     case "propose_staff_changes":

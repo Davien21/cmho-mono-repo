@@ -103,8 +103,16 @@ const whenShort = (date: Date) => {
   return `${day}, ${time}`;
 };
 
+const everySo = (plan: IPayPlan) => (plan.repeat === "weekly" ? "every week" : "every month");
+
+/** "on Friday 2 January at 9:00 am", or "every month, starting Friday 2 January at 9:00 am". */
+const onWhen = (plan: IPayPlan) => {
+  const when = whenText(plan.sendAt ?? new Date());
+  return plan.repeat ? `${everySo(plan)}, starting ${when}` : `on ${when}`;
+};
+
 const heading = (plan: IPayPlan) =>
-  plan.sendAt ? `Here's what I'll send on ${whenText(plan.sendAt)}` : "Here's what I'll send";
+  plan.sendAt ? `Here's what I'll send ${onWhen(plan)}` : "Here's what I'll send";
 
 const toWhom = (plan: IPayPlan) => {
   const payable = payableLines(plan);
@@ -114,7 +122,54 @@ const toWhom = (plan: IPayPlan) => {
 };
 
 export const renderScheduled = (plan: IPayPlan) =>
-  `Scheduled. I'll send ${toWhom(plan)} on ${whenText(plan.sendAt ?? new Date())}.`;
+  `Scheduled. I'll send ${toWhom(plan)} ${onWhen(plan)}.`;
+
+export const renderMoved = (plan: IPayPlan) =>
+  plan.repeat
+    ? `Done. I'll send ${toWhom(plan)} on ${whenText(plan.sendAt ?? new Date())}, and ${everySo(plan)} from then.`
+    : `Done. I'll send ${toWhom(plan)} on ${whenText(plan.sendAt ?? new Date())}.`;
+
+export const renderMoveQuestion = (plan: IPayPlan, to: Date) =>
+  [
+    "<b>Move this payment?</b>",
+    toWhom(plan),
+    `From ${whenText(plan.sendAt ?? new Date())}`,
+    `To ${whenText(to)}`,
+    ...(plan.repeat ? [`It then repeats ${everySo(plan)} from the new day.`] : []),
+  ].join("\n");
+
+// The new time rides in the button itself, so nothing is stored until the tap.
+export const moveButtons = (plan: IPayPlan, to: Date): InlineKeyboard => [
+  [
+    {
+      text: "Yes, move it",
+      callback_data: `move:${plan._id}:${Math.round(to.getTime() / 60_000)}`,
+    },
+    { text: "Leave it", callback_data: `nomove:${plan._id}` },
+  ],
+];
+
+export const renderSkipped = (plan: IPayPlan, skipped: Date) =>
+  `Okay, I'll skip ${timeParts(skipped, "long").day}. The next one is on ${whenText(plan.sendAt ?? new Date())}.`;
+
+/** Said about an hour before a scheduled payment goes out. */
+export const renderReminder = (plan: IPayPlan, totals: PlanTotals) => {
+  const { time } = timeParts(plan.sendAt ?? new Date(), "long");
+  const blocked = plan.lines.filter((line) => line.blockedReason);
+  const cautions = payableLines(plan).flatMap((line) =>
+    cautionsOf(line).map((note) => `${line.name}: ${note.replace(/^⚠️\s*/, "")}`)
+  );
+  return [
+    `Reminder: at ${time} I'll send ${toWhom(plan)}${plan.repeat ? `, as I do ${everySo(plan)}` : ""}.`,
+    ...(totals.shortKobo > 0
+      ? [`Top up at least ${naira(totals.shortKobo)} before then, or it won't be sent.`]
+      : []),
+    ...blocked
+      .slice(0, MAX_BLOCKED_ROWS)
+      .map((line) => escapeHtml(`Left out this time: ${line.name}. ${line.blockedReason}.`)),
+    ...cautions.slice(0, MAX_BLOCKED_ROWS).map((caution) => escapeHtml(`⚠️ ${caution}.`)),
+  ].join("\n");
+};
 
 export const renderScheduledItem = (plan: IPayPlan) => {
   const names = payableLines(plan).map((line) => line.name);
@@ -122,15 +177,26 @@ export const renderScheduledItem = (plan: IPayPlan) => {
     names.length > 1
       ? `\n${escapeHtml([...names.slice(0, 5), ...andMore(5, names.length)].join(", "))}`
       : "";
-  return `<b>Scheduled for ${whenText(plan.sendAt ?? new Date())}</b>\n${toWhom(plan)}${listed}`;
+  const title = plan.repeat
+    ? `${startOfSentence(everySo(plan))}, next on ${whenText(plan.sendAt ?? new Date())}`
+    : `Scheduled for ${whenText(plan.sendAt ?? new Date())}`;
+  return `<b>${title}</b>\n${toWhom(plan)}${listed}`;
 };
 
 export const renderUnscheduled = (plan: IPayPlan) =>
-  `Okay, cancelled. Nothing will be sent on ${whenText(plan.sendAt ?? new Date())}.`;
+  plan.repeat
+    ? "Okay, stopped. Nothing more will be sent from this one."
+    : `Okay, cancelled. Nothing will be sent on ${whenText(plan.sendAt ?? new Date())}.`;
 
-export const scheduledButtons = (plan: IPayPlan): InlineKeyboard => [
-  [{ text: "Cancel it", callback_data: `unschedule:${plan._id}` }],
-];
+export const scheduledButtons = (plan: IPayPlan): InlineKeyboard =>
+  plan.repeat
+    ? [
+        [
+          { text: "Skip this one", callback_data: `skip:${plan._id}` },
+          { text: "Stop repeating", callback_data: `unschedule:${plan._id}` },
+        ],
+      ]
+    : [[{ text: "Cancel it", callback_data: `unschedule:${plan._id}` }]];
 
 export const shortfallLine = (shortKobo: number) =>
   `You don't have enough money to make this payment. Top up at least ${naira(shortKobo)} to continue.`;
@@ -277,7 +343,9 @@ export const planButtons = (
     return [
       [
         {
-          text: `Schedule for ${whenShort(plan.sendAt)}`,
+          text: plan.repeat
+            ? `Schedule ${everySo(plan)}`
+            : `Schedule for ${whenShort(plan.sendAt)}`,
           callback_data: `schedule:${plan._id}`,
         },
       ],

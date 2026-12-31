@@ -84,6 +84,19 @@ unfinished payments are all checked again. One that cannot be sent, or is more t
 late, is not sent: the chat is told why and gets it back as an ordinary request with a Pay
 button. Scheduling is allowed before the money is in; the message says how much to top up.
 
+A scheduled plan can be moved to another time: the model asks with `move_scheduled`, the
+system shows the old and new time, and a tap moves it (the new time rides in the button).
+
+A plan with `repeat` (weekly or monthly) is approved once, with one tap. Each time it comes
+due the next one is created first (its pay run key is made from the series and its place in
+it, so this cannot happen twice), then this one is sent. From the second time on, its people
+are brought up to date before it is announced or sent (`refreshLines`): the bank account now
+on record, anyone no longer on record, anyone with a payment not finished; amounts stay as
+approved. Its buttons are "Skip this one" and "Stop repeating".
+
+About an hour before any scheduled plan goes out the chat gets a reminder with those buttons
+(`claimReminders`), unless it was scheduled within 75 minutes of its time.
+
 ## Who says what
 
 Anything about money that must be said the same way every time is said by the system in fixed

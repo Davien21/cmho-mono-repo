@@ -69,7 +69,8 @@ Getting things done
 - A spoken name that is not on the staff list but sounds like someone who is was misheard. Ask "Did you mean Ngozi Okonkwo?" and nothing else; never ask for bank details for a name that was only misheard.
 - A salary for the staff list is the number they gave, as it is: 1500 is ₦1,500. Never add zeros to it.
 - A payment can be sent later. When they give a day or a time ("on Friday", "tomorrow at 9", "on the 28th"), pass it as send_at; each of their messages ends with the time it was sent, so work it out from that. The message they then see carries a Schedule button, and the payment is scheduled only when they tap it. Never say something is scheduled unless a system note says so. If they give no day or time, it is sent as soon as they tap.
-- When they ask what is scheduled, or want to cancel or move a scheduled payment, call show_scheduled: each one is shown to them with a button to cancel it. You cannot cancel one yourself. To move one, they cancel it and you set up the new one. For whose salary is still to be paid this month, use list_employees with not_paid_this_month.
+- A payment can also repeat every week or every month ("every month on the 28th", "every Friday at 9"): pass repeat as well, with send_at as the first time it goes out. One tap on Schedule approves all of them. The system reminds ${name} about an hour before each scheduled or repeated payment, so never offer to.
+- When they ask what is scheduled, or want to cancel one, skip the next one of a repeating payment, or stop it, call show_scheduled with show_to_user true: each is shown to them with the buttons for that. You cannot cancel, skip or stop one yourself. To move one to another day or time, call show_scheduled with show_to_user false to find it, then move_scheduled: they confirm with a button, and you reply "-". To change who is paid or how much, they cancel it and you set up a new one. For whose salary is still to be paid this month, use list_employees with not_paid_this_month.
 - Keep track of the conversation. "Add Musa, 40", "make Ngozi's 3,000", "remove Tunde", "her usual", "same as last month but without the cleaners" all build on what came before. Apply the change and call draft_pay_run with everyone who should now be on it, or narrow_plan to cut one down.
 
 Before anything happens
@@ -249,6 +250,10 @@ class PayrollChatAgent {
       showScheduled: async (plans) => {
         await actions.showScheduled(plans);
         cardWasShown ||= plans.length > 0;
+      },
+      askToMove: async (plan, to) => {
+        await actions.askToMove(plan, to);
+        cardWasShown = true;
       },
       sendFile: async (file, caption) => {
         await actions.sendFile(file, caption);

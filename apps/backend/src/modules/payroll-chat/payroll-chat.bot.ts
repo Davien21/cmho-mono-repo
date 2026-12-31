@@ -36,8 +36,13 @@ import {
   renderProgress,
   renderResult,
   renderSalariesUpdated,
+  moveButtons,
+  renderMoved,
+  renderMoveQuestion,
+  renderReminder,
   renderScheduled,
   renderScheduledItem,
+  renderSkipped,
   renderUnscheduled,
   scheduledButtons,
   whenText,
@@ -889,6 +894,12 @@ class PayrollChatBot {
           });
         }
       },
+      askToMove: async (plan, to) => {
+        await telegramClient.sendMessage(chatId, renderMoveQuestion(plan, to), {
+          html: true,
+          buttons: moveButtons(plan, to),
+        });
+      },
       sendFile: async (file, caption) => {
         await telegramClient.sendDocument(
           chatId,
@@ -930,7 +941,7 @@ class PayrollChatBot {
     }
     await pinService.touch(userId);
 
-    const [action, id] = data.split(":");
+    const [action, id, extra] = data.split(":");
     await telegramClient.answerCallback(callbackId);
 
     try {
@@ -944,6 +955,29 @@ class PayrollChatBot {
           chatId,
           plan ? renderUnscheduled(plan) : await this.whyNotCancelled(id, chatId)
         );
+      } else if (action === "skip") {
+        const skipped = await payPlanService.skip(id, chatId);
+        await telegramClient.removeButtons(chatId, message.message_id);
+        await this.tell(
+          chatId,
+          skipped
+            ? renderSkipped(skipped.plan, skipped.skipped)
+            : await this.whyNotCancelled(id, chatId),
+          skipped ? scheduledButtons(skipped.plan) : undefined
+        );
+      } else if (action === "move") {
+        const moved = await payPlanService.move(id, chatId, new Date(Number(extra) * 60_000));
+        await telegramClient.removeButtons(chatId, message.message_id);
+        await this.tell(
+          chatId,
+          moved
+            ? renderMoved(moved)
+            : "I couldn't move that one: it is no longer scheduled, or that time has passed.",
+          moved ? scheduledButtons(moved) : undefined
+        );
+      } else if (action === "nomove") {
+        await telegramClient.removeButtons(chatId, message.message_id);
+        await telegramClient.sendMessage(chatId, "Okay, left as it is.");
       } else if (action === "cancel") await this.cancel(chatId, id, message.message_id);
       else if (action === "retry") await this.retry(chatId, id, message.message_id);
       else if (action === "return") await this.returnMoney(chatId, id, message.message_id);
@@ -1091,6 +1125,20 @@ class PayrollChatBot {
     }
   }
 
+  /** Says, about an hour ahead, what is about to go out, with the buttons to stop it. */
+  private async sendReminders() {
+    for (const claimed of await payPlanService.claimReminders()) {
+      try {
+        const isRepeated = Boolean(claimed.repeat) && (claimed.occurrence ?? 0) > 0;
+        const plan = isRepeated ? await payPlanService.refreshLines(claimed) : claimed;
+        const totals = await payPlanService.totals(plan);
+        await this.tell(plan.chatId, renderReminder(plan, totals), scheduledButtons(plan));
+      } catch (error) {
+        logger.error(`Scheduled pay plan ${claimed._id}: no reminder was sent: ${error}`);
+      }
+    }
+  }
+
   private async sayNotSent(plan: IPayPlan, when: string, error: unknown) {
     const waiting = await payPlanService.findForChat(String(plan._id), plan.chatId);
     const isShort = /^Insufficient balance/i.test((error as Error).message ?? "");
@@ -1122,7 +1170,9 @@ class PayrollChatBot {
     const plan = await payPlanService.findForChat(planId, chatId).catch(() => null);
     if (!plan) return "I can't find that one any more.";
     if (plan.status === PayPlanStatus.CANCELLED) return "That one's already cancelled.";
-    if (plan.status === PayPlanStatus.SCHEDULED) return "Tap Cancel it on the scheduled one.";
+    if (plan.status === PayPlanStatus.SCHEDULED) {
+      return "That one is scheduled. Its own buttons cancel or skip it.";
+    }
     return [PayPlanStatus.STARTING, PayPlanStatus.PAYING, PayPlanStatus.DONE].includes(plan.status)
       ? "That one has already been sent, so it can't be cancelled."
       : payPlanService.whyNotWaiting(plan);
@@ -1197,6 +1247,9 @@ class PayrollChatBot {
     try {
       await this.sendDue().catch((error) =>
         logger.error(`Payroll chat scheduled payments: ${error}`)
+      );
+      await this.sendReminders().catch((error) =>
+        logger.error(`Payroll chat reminders: ${error}`)
       );
 
       for (const plan of await payPlanService.recoverStalledStarts()) {

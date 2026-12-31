@@ -40,6 +40,7 @@ import {
   PayPlan,
   PayPlanStatus,
   payableLines,
+  Repeat,
 } from "./pay-plan.model";
 
 const { Types } = mongoose;
@@ -49,6 +50,37 @@ const SOONEST_SEND_MS = 2 * 60 * 1000;
 const LATEST_SEND_MS = 90 * 24 * 60 * 60 * 1000;
 // A scheduled payment the server could not send within this of its time is not sent late.
 const TOO_LATE_MS = 6 * 60 * 60 * 1000;
+const REMIND_BEFORE_MS = 60 * 60 * 1000;
+// No reminder for a payment scheduled so close to its time that the tap was the reminder.
+const NO_REMINDER_WITHIN_MS = 75 * 60 * 1000;
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const MONGO_DUPLICATE_KEY = 11000;
+
+export interface SendWhen {
+  sendAt: Date | null;
+  repeat: Repeat | null;
+}
+
+const NOW: SendWhen = { sendAt: null, repeat: null };
+
+// Lagos keeps one offset all year, so its wall clock is UTC moved by that offset.
+const lagosClock = (date: Date) => new Date(date.getTime() + LAGOS_UTC_OFFSET_HOURS * HOUR_MS);
+
+const dayOfMonth = (date: Date) => lagosClock(date).getUTCDate();
+
+/** The same time of day one week or one month on. A 31st falls on the last day of a shorter month. */
+const oneOn = (from: Date, repeat: Repeat, repeatDay: number | null) => {
+  if (repeat === "weekly") return new Date(from.getTime() + WEEK_MS);
+  const clock = lagosClock(from);
+  const year = clock.getUTCFullYear();
+  const month = clock.getUTCMonth() + 1;
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  const day = Math.min(repeatDay ?? clock.getUTCDate(), lastDay);
+  return new Date(
+    Date.UTC(year, month, day, clock.getUTCHours() - LAGOS_UTC_OFFSET_HOURS, clock.getUTCMinutes())
+  );
+};
 const NOT_FOUND = "I can't find that one any more, so nothing was sent.";
 const STALE_START_MS = 2 * 60 * 1000;
 const PAYEE_POSITION = "Payee";
@@ -461,7 +493,7 @@ class PayPlanService {
     lines: IPayPlanLine[],
     source: string,
     expiresAt = new Date(Date.now() + PLAN_LIFETIME_MS),
-    sendAt: Date | null = null
+    when: SendWhen = NOW
   ) {
     const replaced = await PayPlan.find({
       chatId: context.chatId,
@@ -482,7 +514,8 @@ class PayPlanService {
       lines,
       payRunKey: `tg-${new Types.ObjectId()}`,
       expiresAt,
-      sendAt,
+      sendAt: when.sendAt,
+      repeat: when.sendAt ? when.repeat : null,
     });
 
     return {
@@ -516,21 +549,34 @@ class PayPlanService {
     return at;
   }
 
+  /** When to send, and how often after that, as the model passed them. */
+  sendWhen(lagosTime: unknown, repeat: unknown): SendWhen {
+    const sendAt = this.sendTime(lagosTime);
+    if (repeat === undefined || repeat === null || repeat === "") return { sendAt, repeat: null };
+    if (repeat !== "weekly" && repeat !== "monthly") {
+      throw new BadRequestError("A payment can repeat every week or every month");
+    }
+    if (!sendAt) {
+      throw new BadRequestError("A repeating payment needs the day and time of the first one");
+    }
+    return { sendAt, repeat };
+  }
+
   async draftFromList(
     context: ChatContext,
     people: ListedPerson[],
     readerSaysThousands: boolean,
-    sendAt: Date | null = null
+    when: SendWhen = NOW
   ) {
     if (people.length === 0) throw new BadRequestError("The list is empty");
     if (people.length > 100) {
       throw new BadRequestError("At most 100 people can be paid at once");
     }
     const lines = await this.buildLines(people, readerSaysThousands);
-    return this.saveDraft(context, lines, "list", undefined, sendAt);
+    return this.saveDraft(context, lines, "list", undefined, when);
   }
 
-  async draftFromMonth(context: ChatContext, month?: string, sendAt: Date | null = null) {
+  async draftFromMonth(context: ChatContext, month?: string, when: SendWhen = NOW) {
     const source = month ?? previousMonth(monthOf(new Date()));
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(source)) {
       throw new BadRequestError("Month must look like 2026-11");
@@ -570,7 +616,7 @@ class PayPlanService {
     }
 
     const lines = await this.buildLines(people);
-    const draft = await this.saveDraft(context, lines, `month ${source}`, undefined, sendAt);
+    const draft = await this.saveDraft(context, lines, `month ${source}`, undefined, when);
     return { ...draft, leftOut: paid.size - onRecord.length };
   }
 
@@ -601,7 +647,10 @@ class PayPlanService {
       throw new BadRequestError("Nobody on that list fits that");
     }
 
-    return this.saveDraft(context, lines, plan.source, plan.expiresAt, plan.sendAt ?? null);
+    return this.saveDraft(context, lines, plan.source, plan.expiresAt, {
+      sendAt: plan.sendAt ?? null,
+      repeat: plan.repeat ?? null,
+    });
   }
 
   async findForChat(planId: string, chatId: number): Promise<IPayPlan> {
@@ -726,10 +775,26 @@ class PayPlanService {
             expiresAt: { $gt: new Date() },
             sendAt: { $gt: new Date() },
           },
-          { $set: { status: PayPlanStatus.SCHEDULED, scheduledBy: userId } },
+          {
+            $set: {
+              status: PayPlanStatus.SCHEDULED,
+              scheduledBy: userId,
+              scheduledAt: new Date(),
+              reminderSent: false,
+            },
+          },
           { new: true }
         ).lean<IPayPlan>()
       : null;
+    if (plan?.repeat) {
+      const series = {
+        series: plan._id,
+        occurrence: 0,
+        repeatDay: plan.repeat === "monthly" ? dayOfMonth(plan.sendAt!) : null,
+      };
+      await PayPlan.updateOne({ _id: plan._id }, { $set: series });
+      return { ...plan, ...series };
+    }
     if (plan) return plan;
 
     const current = await this.findForChat(planId, chatId);
@@ -755,6 +820,171 @@ class PayPlanService {
       { $set: { status: PayPlanStatus.CANCELLED } },
       { new: true }
     ).lean<IPayPlan>();
+  }
+
+  /** Moves a scheduled plan to another time. A repeating one keeps its rhythm from there. */
+  async move(planId: string, chatId: number, sendAt: Date) {
+    if (!Types.ObjectId.isValid(planId)) return null;
+    const fromNow = sendAt.getTime() - Date.now();
+    if (!(fromNow >= SOONEST_SEND_MS && fromNow <= LATEST_SEND_MS)) return null;
+    const plan = await PayPlan.findOne({ _id: planId, chatId, status: PayPlanStatus.SCHEDULED })
+      .select("repeat")
+      .lean<IPayPlan>();
+    if (!plan) return null;
+    return PayPlan.findOneAndUpdate(
+      { _id: planId, chatId, status: PayPlanStatus.SCHEDULED },
+      {
+        $set: {
+          sendAt,
+          scheduledAt: new Date(),
+          reminderSent: false,
+          ...(plan.repeat === "monthly" ? { repeatDay: dayOfMonth(sendAt) } : {}),
+        },
+      },
+      { new: true }
+    ).lean<IPayPlan>();
+  }
+
+  /** The next time a repeating plan is due after the one it holds, never in the past. */
+  private nextTime(plan: IPayPlan) {
+    let next = oneOn(plan.sendAt ?? new Date(), plan.repeat!, plan.repeatDay ?? null);
+    while (next.getTime() <= Date.now() + SOONEST_SEND_MS) {
+      next = oneOn(next, plan.repeat!, plan.repeatDay ?? null);
+    }
+    return next;
+  }
+
+  /** Leaves out the coming one of a repeating plan and waits for the one after. */
+  async skip(planId: string, chatId: number) {
+    if (!Types.ObjectId.isValid(planId)) return null;
+    const plan = await PayPlan.findOne({
+      _id: planId,
+      chatId,
+      status: PayPlanStatus.SCHEDULED,
+      repeat: { $ne: null },
+    }).lean<IPayPlan>();
+    if (!plan?.sendAt) return null;
+    const moved = await PayPlan.findOneAndUpdate(
+      { _id: plan._id, status: PayPlanStatus.SCHEDULED, sendAt: plan.sendAt },
+      { $set: { sendAt: this.nextTime(plan), reminderSent: false, scheduledAt: new Date() } },
+      { new: true }
+    ).lean<IPayPlan>();
+    return moved ? { plan: moved, skipped: plan.sendAt } : null;
+  }
+
+  /**
+   * Scheduled plans due within the hour that have not been announced, each claimed for this
+   * caller alone. One scheduled only a little before its time is marked and left out.
+   */
+  async claimReminders(): Promise<IPayPlan[]> {
+    const claimed: IPayPlan[] = [];
+    for (;;) {
+      const now = Date.now();
+      const plan = await PayPlan.findOneAndUpdate(
+        {
+          status: PayPlanStatus.SCHEDULED,
+          reminderSent: { $ne: true },
+          sendAt: { $gt: new Date(now), $lte: new Date(now + REMIND_BEFORE_MS) },
+        },
+        { $set: { reminderSent: true } },
+        { new: true, sort: { sendAt: 1 } }
+      ).lean<IPayPlan>();
+      if (!plan) return claimed;
+      const noticeMs = plan.sendAt!.getTime() - (plan.scheduledAt?.getTime() ?? 0);
+      if (noticeMs >= NO_REMINDER_WITHIN_MS) claimed.push(plan);
+    }
+  }
+
+  /**
+   * Sets up the one after a repeating plan that has come due. Its pay run key is made from
+   * the series and its place in it, so doing this twice makes one plan.
+   */
+  private async scheduleNext(plan: IPayPlan) {
+    const series = plan.series ?? plan._id;
+    const occurrence = (plan.occurrence ?? 0) + 1;
+    // Everyone approved at the start stays in the series. Someone left out of one turn (a
+    // payment not finished, say) is looked at afresh for the next.
+    const everyone = (plan.occurrence ?? 0) === 0 ? payableLines(plan) : plan.lines;
+    try {
+      await PayPlan.create({
+        chatId: plan.chatId,
+        requestedBy: plan.requestedBy,
+        mode: plan.mode,
+        source: plan.source,
+        lines: everyone.map((line) => ({ ...line, notes: [], blockedReason: null })),
+        payRunKey: `tg-${series}-${occurrence}`,
+        expiresAt: new Date(Date.now() + PLAN_LIFETIME_MS),
+        status: PayPlanStatus.SCHEDULED,
+        sendAt: this.nextTime(plan),
+        scheduledBy: plan.scheduledBy,
+        scheduledAt: new Date(),
+        repeat: plan.repeat,
+        repeatDay: plan.repeatDay,
+        series,
+        occurrence,
+      });
+    } catch (error) {
+      if ((error as { code?: number }).code !== MONGO_DUPLICATE_KEY) throw error;
+    }
+  }
+
+  /**
+   * Brings a repeated plan's people up to date before it is announced or sent: the bank
+   * account now on record, anyone no longer on record, anyone with a payment not finished.
+   * The amounts stay as they were approved.
+   */
+  async refreshLines(plan: IPayPlan): Promise<IPayPlan> {
+    const [employees, unfinished] = await Promise.all([
+      Employee.find({ isDeleted: { $ne: true } }).lean<IEmployee[]>(),
+      transactionsService.getUnfinishedPayments(bachsClient.mode),
+    ]);
+    const byId = new Map(employees.map((e) => [String(e._id), e]));
+    const unfinishedById = new Map(
+      unfinished.map((tx) => [String((tx.employee as any)?._id ?? tx.employee), tx])
+    );
+
+    const lines = plan.lines.map((line): IPayPlanLine => {
+      const fresh: IPayPlanLine = { ...line, notes: [], blockedReason: null, bankChanged: false };
+      const found = line.employee
+        ? byId.get(String(line.employee))
+        : matchEmployee(line.name, line.bank?.account_number, employees);
+      const employee =
+        found && "kind" in found ? (found.kind === "found" ? found.employee : null) : found;
+
+      if (!employee) {
+        // Never paid before as an outsider, so still to be paid from the details approved.
+        if (line.employee || !line.bank) fresh.blockedReason = "No longer on record";
+        return fresh;
+      }
+
+      fresh.employee = employee._id;
+      fresh.name = employee.name;
+      fresh.isNewPerson = false;
+      fresh.onStaffList = !employee.isPayee;
+      fresh.salaryOnRecordKobo = nairaToKobo(employee.salary);
+      if (!employee.bank) {
+        fresh.blockedReason = "No bank details on record";
+        return fresh;
+      }
+      if (line.bank && !isSameAccount(employee.bank, line.bank)) {
+        fresh.notes.push(
+          `⚠️ Bank details changed since last time, now ${employee.bank.bank_name} ••${employee.bank.account_number.slice(-4)}`
+        );
+      }
+      fresh.bank = employee.bank;
+
+      const earlier = unfinishedById.get(String(employee._id));
+      if (earlier) {
+        fresh.blockedReason =
+          earlier.status === TransactionStatus.PENDING
+            ? `An earlier ${naira(earlier.amountInKobo)} is still on its way`
+            : `An earlier ${naira(earlier.amountInKobo)} ${STILL_WAITING}`;
+      }
+      return fresh;
+    });
+
+    await PayPlan.updateOne({ _id: plan._id }, { $set: { lines } });
+    return { ...plan, lines };
   }
 
   scheduledPlans(chatId?: number) {
@@ -791,13 +1021,19 @@ class PayPlanService {
    */
   async startScheduled(plan: IPayPlan): Promise<IPayPlan> {
     try {
+      // The one after is set up first, so a repeat goes on whatever happens to this one.
+      let due = plan;
+      if (plan.repeat) {
+        await this.scheduleNext(plan);
+        if ((plan.occurrence ?? 0) > 0) due = await this.refreshLines(plan);
+      }
       const lateBy = Date.now() - (plan.sendAt?.getTime() ?? Date.now());
       if (lateBy > TOO_LATE_MS) {
         throw new BadRequestError(
           "I couldn't send it at its time, and it is too late now to send it without asking."
         );
       }
-      return await this.open(plan);
+      return await this.open(due);
     } catch (error) {
       await PayPlan.updateOne(
         { _id: plan._id },
@@ -805,6 +1041,7 @@ class PayPlanService {
           $set: {
             status: PayPlanStatus.DRAFT,
             sendAt: null,
+            repeat: null,
             expiresAt: new Date(Date.now() + PLAN_LIFETIME_MS),
             failureReason: error instanceof Error ? error.message : "Unknown error",
           },

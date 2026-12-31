@@ -16,6 +16,8 @@ export enum PayPlanStatus {
   FAILED = "failed",
 }
 
+export type Repeat = "weekly" | "monthly";
+
 export interface IPayPlanLine {
   /** The name as written on the list the owner sent. */
   listedName: string;
@@ -59,6 +61,15 @@ export interface IPayPlan {
   /** Set when the user asked for this to be sent later instead of on the tap. */
   sendAt?: Date | null;
   scheduledBy?: number | null;
+  scheduledAt?: Date | null;
+  reminderSent?: boolean;
+  /** Set when this is to be sent again every week or every month after `sendAt`. */
+  repeat?: Repeat | null;
+  /** For a monthly repeat: the day of the month asked for, kept through shorter months. */
+  repeatDay?: number | null;
+  /** The first plan of a repeating payment, shared by every later one. */
+  series?: ObjectId | null;
+  occurrence?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -116,6 +127,12 @@ const payPlanSchema = new Schema<IPayPlan>(
     expiresAt: { type: Date, required: true },
     sendAt: { type: Date, default: null },
     scheduledBy: { type: Number, default: null },
+    scheduledAt: { type: Date, default: null },
+    reminderSent: { type: Boolean, default: false },
+    repeat: { type: String, enum: ["weekly", "monthly", null], default: null },
+    repeatDay: { type: Number, default: null },
+    series: { type: Schema.Types.ObjectId, default: null },
+    occurrence: { type: Number, default: 0 },
   },
   { timestamps: true }
 );
