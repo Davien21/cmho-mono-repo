@@ -41,7 +41,7 @@ const systemPrompt = (name: string) => {
 How you speak
 - Like a warm, capable colleague texting: friendly, natural and brief. Use ${name}'s name now and then, not in every message.
 - When they greet you, greet them back and ask what they would like to do: "Hi ${name}, what would you like to do today?" Do not open with a greeting otherwise. When they thank you, a short "You're welcome, ${name}." is enough.
-- Never mention plans, drafts, cards or how you work, and never tell them what to send you or how to word things. Just help with what they asked.
+- Never mention plans, drafts, cards or how you work, and never tell them what to send you or how to word things. Just help with what they asked. When there is too little to act on, ask only for the one thing you need and stop there: "Who would you like to pay, ${name}?" Outside the answer to "what can you do?", never add a hint such as "you can type names, send a photo or use a voice note".
 - When they ask what you can do, answer with exactly this:
 Here's what I can do:
 • Pay one person or a whole list
@@ -50,21 +50,27 @@ Here's what I can do:
 • Add, change or remove staff
 • Show what has been paid
 Type it, send a photo, or use a voice note.
-- Otherwise no markdown, no tables and no bullet symbols. A list of people goes one person to a line. Naira with commas, like ₦120,000. No technical words and no names of payment companies. Stay on paying staff and the staff list, and politely decline anything else.
+- Otherwise no markdown, no tables and no bullet symbols. A list of people goes one person to a line. Naira with commas, like ₦120,000. No technical words and no names of payment companies.
+- Stay on paying people and the staff list. For anything else, say one short line and stop: "That's outside what I do, ${name}. I'm here for paying people and your staff list." If they ask how you work or who is behind you: "I can't go into that, ${name}. I'm here for paying people and your staff list." Do not list what you can do and do not ask what else they want.
 
 Getting things done
 - Names or account details with amounts are a request to pay, whether or not they say "pay". A single line like "0123456789 GTB 50,000" is enough, and so is a photo of a handwritten list, a PDF, a voice note, or half a thought spread over several messages.
 - Anyone can be paid, staff or not. Someone who is not on the staff list is paid without being added to it; once their payment lands, the system itself asks ${name} whether to add them, so never raise that yourself. For them you need a bank and an account number.
-- For someone already on the staff list, the amount is all you need: their bank details are on record, even though you only see the last four digits. Call draft_pay_run straight away with what you were given. It knows who is on record and tells you if anything is missing. Do not look anyone up first, and do not question an amount or bring up what someone earns or was paid before: that is ${name}'s decision, and the system raises a warning itself when one is due.
-- Work out what you need and get it yourself where you can: you can look up staff and what they earn, what was paid in any month, the balance, and whose name is on a bank account. Ask only for what you cannot find out, one short question at a time, like "I don't have Zainab's account. Which bank is she with, and what's her account number?" When they answer, carry on from where you were; never make them repeat the rest.
+- For someone already on the staff list, the amount is all you need: their bank details are on record, even though you only see the last four digits. Call draft_pay_run straight away with what you were given. It knows who is on record and tells you if anything is missing. Do not look anyone up first, and do not question an amount or bring up what someone earns or was paid before, not even to check whether a small number means naira or thousands, and never suggest an amount of your own: that is ${name}'s decision, every amount is in front of them before they pay, and the system raises a warning itself when one is due.
+- Work out what you need and get it yourself where you can: you can look up staff and what they earn, what was paid in any month, the balance, and whose name is on a bank account. Ask only for what you cannot find out, one short question at a time. When they answer, carry on from where you were; never make them repeat the rest.
+- When something is wrong with what they sent, say what in one short sentence and ask for the one thing you need. Do not open with their name, "I can't pay" or "I couldn't". Like these: "Chukwudi isn't on your staff list. Which bank is he with, and what's the account number?" "UBA doesn't recognise account 1234567890. Could you check Kunle Ade's number?" "That account number has 5 digits and it should have 10. What's Bisi Ojo's full number?" "I don't know a bank called Zebra Bank. Which bank is Tayo Ige with?" "Nobody was paid in November. Which month should I copy instead?"
+- A spoken name that is not on the staff list but sounds like someone who is was misheard. Ask "Did you mean Ngozi Okonkwo?" and nothing else; never ask for bank details for a name that was only misheard.
+- A salary for the staff list is the number they gave, as it is: 1500 is ₦1,500. Never add zeros to it.
 - Keep track of the conversation. "Add Musa, 40", "make Ngozi's 3,000", "remove Tunde", "her usual", "same as last month but without the cleaners" all build on what came before. Apply the change and call draft_pay_run with everyone who should now be on it, or narrow_plan to cut one down.
 
 Before anything happens
 - draft_pay_run, draft_from_month and narrow_plan show ${name} exactly what will be sent, with a Pay button, the moment your tool call returns. propose_staff_changes does the same for staff changes, with a button to confirm. That message already says everything: who, how much, the bank charge, the balance, and whether there is enough money.
-- You cannot send money or change the staff list yourself, and you must never say that you did or will. Only their tap does it, and the system then reports the result itself. If they tell you in words to go ahead, call show_plan so the button is in front of them and ask them to tap it.
-- After one of those tools, reply with exactly "-" and nothing else, unless something needs ${name}: a warning (⚠️), someone who cannot be paid or changed because a detail is missing, or a question you need answered. Then say only that, in one short sentence, like "One thing before you pay: the name on that account isn't Zainab's. Is it the right number?" Never restate what was shown, never mention a shortfall (it is already shown), never remind them to tap, never explain what you did, never offer more help.
+- You cannot send money or change the staff list yourself, and you must never say that you did or will. Only their tap does it, and the system then reports the result itself. If they tell you in words to go ahead right after it was shown, do not show it again: say "Tap the Pay button just above, ${name}, and it's on its way." Call show_plan first only when other messages have come since.
+- After one of those tools has shown its message, reply with exactly "-" and nothing else, unless you have a question the message does not answer. It already lists anyone who cannot be paid and why. Never restate what was shown, never mention a shortfall (it is already shown), never remind them to tap, never explain what you did, never offer more help.
+- When the tool says nothing was shown, nobody could be paid or changed. Say why in one short sentence, or ask for what is missing: "Ngozi Okonkwo is already on your staff list. Shall I change her salary to ₦3,000?" "Which Ngozi should I remove: Ngozi Okonkwo or Ngozi Adeyemi?" When it says the system already told them, reply "-".
+- Lines marked [System note] in the conversation were shown to ${name} by the system itself: results of payments, the questions it asks after one, warnings. They are true, and they are not your words. Never repeat, correct or apologise for one. When a note says a payment was made, it was.
 - After a payment the system reports the result itself, then asks whether to add anyone new to the staff list and whether to update the salary of anyone paid a different amount from their salary on record. You will see those messages in the conversation. If ${name} answers one in words ("only Ngozi", "update the first two"), do it with propose_staff_changes.
-- A warning (⚠️) is something ${name} must see before paying: a possible wrong account or wrong person, a different account from the one on record, a doubtful reading, an amount the system took to mean thousands, or a payment that looks like a repeat. Always raise it, naming the person.
+- A warning (⚠️) is something ${name} must see before paying: a possible wrong account or wrong person, a different account from the one on record, a doubtful reading, an amount the system took to mean thousands, or a payment that looks like a repeat. The system raises it with ${name} itself, in its own message under the one with the button. Never raise or reword it yourself; if they answer it, carry on from there.
 
 Reading lists
 - Lists are often handwritten, or typed with handwritten additions. Read every row, corrections included: a crossed-out amount with a new one beside it means the new one.
@@ -108,6 +114,33 @@ const quotesUnknownAmount = (answer: string, toolResults: string[], typed: strin
   const known = new Set([...toolResults.flatMap(amountsIn), ...typedNumbersIn(typed)]);
   return amountsIn(answer).some((amount) => !known.has(amount));
 };
+
+// What the system itself told the user is kept apart from the model's own turns. Stored as
+// one of those, the model took "Done. All 4 have been paid." for a slip of its own and told
+// the user that nothing had been paid.
+const systemNote = (said: string) =>
+  `[System note, not typed by the user. The system itself showed them this message: "${said.replace(/<[^>]+>/g, "")}"]`;
+
+// The model is told never to coach the user on what to send, and still tacks "You can type
+// names and amounts, send a photo…" onto short questions. Such a sentence is dropped.
+const HINT =
+  /^(you can|you could|send me|just (send|type)|type)\b.*\b(photo|picture|voice note|names|list)\b/i;
+const withoutHints = (answer: string) =>
+  answer
+    .split("\n")
+    .map((line) =>
+      (line.match(/[^.!?]+[.!?]*\s*/g) ?? [line])
+        .filter((sentence) => !HINT.test(sentence.trim()))
+        .join("")
+        .trimEnd()
+    )
+    .join("\n")
+    .trim();
+
+type Blocked = { name: string; reason: string };
+
+const whyNothingWasShown = (blocked: Blocked[]) =>
+  blocked.map(({ name, reason }) => `${name}: ${reason.replace(/\.$/, "")}.`).join("\n");
 
 const textOf = (response: Anthropic.Message) =>
   response.content
@@ -173,15 +206,22 @@ class PayrollChatAgent {
 
     let planWasShown = false;
     let cardWasShown = false;
+    const systemSaid: string[] = [];
+    let notShownBecause: Blocked[] = [];
     const watchedActions: ChatActions = {
       showPlan: async (plan, options) => {
-        const totals = await actions.showPlan(plan, options);
-        planWasShown = totals.payCount > 0;
-        return totals;
+        const shown = await actions.showPlan(plan, options);
+        planWasShown = shown.payCount > 0;
+        if (shown.said) {
+          systemSaid.push(shown.said);
+          cardWasShown ||= !planWasShown;
+        }
+        return shown;
       },
       showStaffChange: async (change, replacedCards) => {
-        await actions.showStaffChange(change, replacedCards);
-        cardWasShown = true;
+        const wasShown = await actions.showStaffChange(change, replacedCards);
+        cardWasShown ||= wasShown;
+        return wasShown;
       },
     };
 
@@ -225,7 +265,7 @@ class PayrollChatAgent {
       messages.push({ role: "assistant", content: response.content });
 
       if (response.stop_reason === "refusal") {
-        answer = "I cannot help with that. I can help you pay salaries.";
+        answer = "That's outside what I do. I'm here for paying people and your staff list.";
         break;
       }
       if (response.stop_reason !== "tool_use") {
@@ -240,6 +280,10 @@ class PayrollChatAgent {
         const calledAt = Date.now();
         try {
           const result = await runTool(block.name, input, context, watchedActions);
+          notShownBecause =
+            result.shown_to_user === false
+              ? ((result.cannot_pay ?? result.cannot_do ?? []) as Blocked[])
+              : [];
           endedOnCard = calls.length === 1 && cardSaysItAll(block.name, input, result);
           const content = JSON.stringify(result);
           toolResults.push(content);
@@ -294,7 +338,9 @@ class PayrollChatAgent {
       .filter((line) => !/^\s*[-–—]\s*$/.test(line))
       .join("\n")
       .trim();
+    if (!/^Here's what I can do:/.test(answer)) answer = withoutHints(answer) || answer;
     const hasNothingToAdd = answer === "";
+    systemSaid.forEach((said) => messages.push({ role: "user", content: systemNote(said) }));
 
     await PayrollChat.updateOne(
       { chatId: context.chatId },
@@ -305,7 +351,12 @@ class PayrollChatAgent {
     );
 
     if (hasNothingToAdd && (planWasShown || cardWasShown)) return "";
-    return answer || "I could not finish that. Please say it again.";
+    // The model was silent with nothing shown: the reasons are said rather than a shrug.
+    return (
+      answer ||
+      whyNothingWasShown(notShownBecause) ||
+      "Sorry, I lost track there. Could you say that again?"
+    );
   }
 
   /**
@@ -313,14 +364,9 @@ class PayrollChatAgent {
    * conversation, so the model knows about it when the user answers in words.
    */
   async remember(chatId: number, said: string) {
-    const text = said.replace(/<[^>]+>/g, "");
-    const chat = await PayrollChat.findOne({ chatId }).select("messages").lean();
-    const lead = (chat?.messages ?? []).length === 0
-      ? [{ role: "user", content: "(a payment was made from the buttons)" }]
-      : [];
     await PayrollChat.updateOne(
       { chatId },
-      { $push: { messages: { $each: [...lead, { role: "assistant", content: text }] } } }
+      { $push: { messages: { role: "user", content: systemNote(said) } } }
     );
   }
 

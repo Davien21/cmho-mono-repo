@@ -6,6 +6,14 @@ import {
 } from "../transactions/transactions.types";
 import { escapeHtml, naira, people } from "./format";
 import {
+  HARD_TO_READ,
+  HELD_UNDER,
+  isCaution,
+  LISTED_TWICE,
+  NOT_ON_RECORD,
+  PAID_TODAY,
+} from "./notes";
+import {
   differsFromSalary,
   IPayPlan,
   IPayPlanLine,
@@ -40,8 +48,7 @@ const bankLine = (line: IPayPlanLine, showFullBank: boolean) => {
   return `${line.bank.bank_name} ${number}${holder}`;
 };
 
-const cautionsOf = (line: IPayPlanLine) =>
-  line.notes.filter((note) => note.startsWith("⚠️"));
+const cautionsOf = (line: IPayPlanLine) => line.notes.filter(isCaution);
 
 // Only what could be a mistake is shown under a person: a warning, or an amount that is not
 // the salary on record. Everything else made the card long to read.
@@ -66,10 +73,11 @@ const splitIntoMessages = (blocks: string[]) => {
   return messages;
 };
 
+export const shortfallLine = (shortKobo: number) =>
+  `You don't have enough money to make this payment. Top up at least ${naira(shortKobo)} to continue.`;
+
 const moneyLine = (totals: PlanTotals) => {
-  if (totals.shortKobo > 0) {
-    return `You don't have enough money to make this payment. Top up at least ${naira(totals.shortKobo)} to continue.`;
-  }
+  if (totals.shortKobo > 0) return shortfallLine(totals.shortKobo);
   const charges = `${naira(totals.chargesKobo)} bank ${totals.payCount === 1 ? "charge" : "charges"}`;
   return `${charges} · Balance ${naira(totals.availableKobo)}`;
 };
@@ -88,6 +96,46 @@ const cantPayBlock = (plan: IPayPlan) => {
     ...rows,
     ...andMore(rows.length, blocked.length),
   ].join("\n");
+};
+
+const startOfSentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+const midSentence = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
+
+const cautionOf = (line: IPayPlanLine, note: string) => {
+  const name = line.name;
+  if (note.startsWith(NOT_ON_RECORD)) {
+    return `this isn't the account I have for ${name}. If you pay, it replaces the one on record. Is the new account right?`;
+  }
+  if (note.startsWith(HELD_UNDER)) {
+    return `the bank has this account under ${note.slice(HELD_UNDER.length)}, not ${name}. Is it the right account?`;
+  }
+  if (note.startsWith(PAID_TODAY) && note.endsWith("today")) {
+    return `${name} was already paid ${naira(line.amountKobo)} today. Is this a second payment?`;
+  }
+  if (note.startsWith(HARD_TO_READ)) {
+    return `I wasn't sure about ${name}'s row (${note.slice(HARD_TO_READ.length)}). Is it right?`;
+  }
+  return `for ${name}, ${midSentence(note.replace(/^⚠️\s*/, "").replace(/\.$/, ""))}.`;
+};
+
+/**
+ * What the system says under a card when a person on it carries a warning. Said by the
+ * system in fixed words, so a changed account or a repeat is raised the same way every time.
+ */
+export const renderCautions = (plan: IPayPlan): string | null => {
+  const said = payableLines(plan).flatMap((line) =>
+    cautionsOf(line)
+      .filter((note) => note !== LISTED_TWICE)
+      .map((note) => cautionOf(line, note))
+  );
+  if (said.length === 0) return null;
+  if (said.length === 1) return escapeHtml(`One thing before you pay: ${said[0]}`);
+  const shown = said.slice(0, MAX_BLOCKED_ROWS).map((words) => `• ${startOfSentence(words)}`);
+  return escapeHtml(
+    ["A few things to check before you pay:", ...shown, ...andMore(shown.length, said.length)].join(
+      "\n"
+    )
+  );
 };
 
 /** A longer list goes out as a PDF with a short summary under it. */
@@ -208,12 +256,16 @@ export const renderProgress = (progress: PlanProgress) =>
     ? SENDING
     : `Sending… ${progress.total - progress.pending} of ${progress.total} done`;
 
+const wasTriedAgain = (tx: PaidTransaction) => (tx.providerMeta.payoutAttempt ?? 1) > 1;
+
+// What the pay code records when the bank gives no reason of its own.
+const NO_REASON_GIVEN = /^we couldn't send this payout/i;
+
 const failureLine = (tx: PaidTransaction) => {
-  const reason = (tx.providerMeta.failureReason || "The bank turned it down").replace(
-    /\.$/,
-    ""
-  );
-  return `${escapeHtml(tx.employee.name)}'s ${naira(tx.amountInKobo)} didn't go through. ${escapeHtml(reason)}.`;
+  const given = (tx.providerMeta.failureReason ?? "").trim().replace(/\.$/, "");
+  const reason = given && !NO_REASON_GIVEN.test(given) ? ` ${escapeHtml(given)}.` : "";
+  const outcome = wasTriedAgain(tx) ? "still didn't go through" : "didn't go through";
+  return `${escapeHtml(tx.employee.name)}'s ${naira(tx.amountInKobo)} ${outcome}.${reason}`;
 };
 
 /** One message, or several when many payments failed. */
@@ -228,11 +280,23 @@ export const renderResult = (progress: PlanProgress): string[] => {
         ? `Done. ${naira(only.amountInKobo)} has reached ${escapeHtml(only.employee.name)}.`
         : `Done. ${progress.total === 2 ? "Both" : `All ${progress.total}`} have been paid.`
     );
-  } else if (progress.paid.length > 0 || progress.total > failures.length) {
-    rows.push(`${progress.paid.length} of ${progress.total} have been paid.`);
+  } else if (progress.paid.length > 0 && !failures.some(wasTriedAgain)) {
+    const count = progress.paid.length;
+    rows.push(`${count} of ${progress.total} ${count === 1 ? "has" : "have"} been paid.`);
   }
 
-  failures.forEach((tx) => rows.push(failureLine(tx)));
+  // After a second try that failed, that one is said first and the rest only as waiting.
+  const triedAgain = failures.filter(wasTriedAgain);
+  triedAgain.forEach((tx) => rows.push(failureLine(tx)));
+  failures
+    .filter((tx) => !wasTriedAgain(tx))
+    .forEach((tx) =>
+      rows.push(
+        triedAgain.length > 0
+          ? `${escapeHtml(tx.employee.name)}'s ${naira(tx.amountInKobo)} is still waiting too.`
+          : failureLine(tx)
+      )
+    );
   progress.returned.forEach((tx) =>
     rows.push(
       `${escapeHtml(tx.employee.name)}'s ${naira(tx.amountInKobo)} is back in your balance.`
@@ -322,11 +386,16 @@ export const renderStaffChange = (change: IStaffChange): string[] => {
 export const staffChangeButtons = (change: IStaffChange): InlineKeyboard | undefined => {
   const ready = readyItems(change);
   if (ready.length === 0) return undefined;
-  const isOneRemoval = ready.length === 1 && ready[0].action === "remove";
+  const areAllRemovals = ready.every((item) => item.action === "remove");
   return [
     [
       {
-        text: isOneRemoval ? "Yes, remove" : "Yes, go ahead",
+        // Says how many people one tap takes off the list.
+        text: !areAllRemovals
+          ? "Yes, go ahead"
+          : ready.length === 1
+            ? "Yes, remove"
+            : `Yes, remove all ${ready.length}`,
         callback_data: `staff:${change._id}`,
       },
     ],
@@ -397,12 +466,18 @@ export const renderStaffDone = ({ done, notDone }: StaffChangeOutcome) => {
   const outcome = {
     add: "has been added",
     update: "has been updated",
-    remove: "is off the list",
+    remove: "is off your staff list",
   } as const;
-  const lines = done.map(
+  const lines = done.map((item) => {
     // A removal is stored with no `set` at all: Mongoose drops the empty object.
-    (item) => `${item.set?.name ?? item.name} ${outcome[item.action]}.`
-  );
+    const set = item.set ?? {};
+    const name = set.name ?? item.name;
+    const isOnlySalary =
+      item.action === "update" && set.salary !== undefined && Object.keys(set).length === 1;
+    return isOnlySalary
+      ? `${name}'s salary is now ${salaryText(set.salary!)}.`
+      : `${name} ${outcome[item.action]}.`;
+  });
   const problems = notDone.map(
     ({ name, reason }) => `${name} was not changed: ${reason.replace(/\.$/, "")}.`
   );

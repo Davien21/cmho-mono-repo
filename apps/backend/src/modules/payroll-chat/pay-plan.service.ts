@@ -24,6 +24,15 @@ import { freshBalance } from "./balance";
 import { naira } from "./format";
 import { matchBank, matchEmployee, isSameName, namesOverlap } from "./matching";
 import {
+  HARD_TO_READ,
+  HELD_UNDER,
+  LISTED_TWICE,
+  NOT_ON_RECORD,
+  oneOf,
+  PAID_TODAY,
+  STILL_WAITING,
+} from "./notes";
+import {
   differsFromSalary,
   IPayPlan,
   IPayPlanLine,
@@ -35,6 +44,7 @@ import {
 const { Types } = mongoose;
 
 const PLAN_LIFETIME_MS = 60 * 60 * 1000;
+const NOT_FOUND = "I can't find that one any more, so nothing was sent.";
 const STALE_START_MS = 2 * 60 * 1000;
 const PAYEE_POSITION = "Payee";
 const STAFF_POSITION = "Staff";
@@ -165,10 +175,12 @@ class PayPlanService {
   ): Promise<{ bank: IEmployeeBank; isConfirmed: boolean } | { problem: string }> {
     const accountNumber = person.accountNumber ?? "";
     if (!/^\d{10}$/.test(accountNumber)) {
-      return { problem: `Account number ${accountNumber} is not 10 digits` };
+      return {
+        problem: `Account number ${accountNumber} has ${accountNumber.length} digits and it should have 10`,
+      };
     }
     if (!person.bankName) {
-      return { problem: "The list has an account number but no bank name" };
+      return { problem: "No bank given for this account number" };
     }
 
     const banks = await banksService.getNigerianBanks();
@@ -177,8 +189,8 @@ class PayPlanService {
       const closest = match.suggestions.map((bank) => bank.name).join(", ");
       return {
         problem: closest
-          ? `Bank "${person.bankName}" is not clear. Closest: ${closest}`
-          : `Bank "${person.bankName}" was not recognised`,
+          ? `Not sure which bank "${person.bankName}" is. Closest: ${closest}`
+          : `I don't know a bank called "${person.bankName}"`,
       };
     }
 
@@ -199,7 +211,7 @@ class PayPlanService {
       };
     } catch {
       return {
-        problem: `${match.bank.name} could not confirm account ${accountNumber}`,
+        problem: `${match.bank.name} doesn't recognise account ${accountNumber}`,
       };
     }
   }
@@ -227,11 +239,11 @@ class PayPlanService {
       paidByEmployee(todayRange(), SENT_OR_ON_ITS_WAY),
       paidByEmployee(monthOf(new Date()), SENT_OR_ON_ITS_WAY),
     ]);
-    const unfinishedIds = new Set(
-      unfinished.map((tx) => String((tx.employee as any)?._id ?? tx.employee))
+    const unfinishedById = new Map(
+      unfinished.map((tx) => [String((tx.employee as any)?._id ?? tx.employee), tx])
     );
     const byId = new Map(employees.map((e) => [String(e._id), e]));
-    const seen = new Set<string>();
+    const seen = new Map<string, IPayPlanLine>();
     const lines: IPayPlanLine[] = [];
     // Fetched once here, or every bank check below would ask for the list at the same time.
     if (listed.some((person) => person.accountNumber)) {
@@ -285,7 +297,7 @@ class PayPlanService {
         onStaffList: false,
         salaryOnRecordKobo: null,
         bankChanged: false,
-        notes: person.doubt ? [`⚠️ Hard to read, please check: ${person.doubt}`] : [],
+        notes: person.doubt ? [`${HARD_TO_READ}${person.doubt}`] : [],
         blockedReason: null,
       };
       lines.push(line);
@@ -312,8 +324,7 @@ class PayPlanService {
 
       const { match } = person;
       if (match.kind === "unclear") {
-        const names = match.candidates.map((e) => e.name).join(", ");
-        block(`More than one person matches: ${names}. Say which one.`);
+        block(`Could be ${oneOf(match.candidates.map((e) => e.name))}`);
         return;
       }
 
@@ -343,15 +354,23 @@ class PayPlanService {
         return;
       }
 
+      // The same row twice is paid once, and said so under the row that stays. Two different
+      // amounts for one person cannot be settled here, so the second is left for the user.
       const isRepeat = (key: string) => {
-        if (seen.has(key)) return true;
-        seen.add(key);
-        return false;
+        const first = seen.get(key);
+        if (!first) {
+          seen.set(key, line);
+          return false;
+        }
+        if (first.amountKobo === line.amountKobo) {
+          lines.splice(lines.indexOf(line), 1);
+          if (!first.notes.includes(LISTED_TWICE)) first.notes.push(LISTED_TWICE);
+        } else {
+          block("On the list twice with different amounts");
+        }
+        return true;
       };
-      if (employee && isRepeat(String(employee._id))) {
-        block("Listed twice");
-        return;
-      }
+      if (employee && isRepeat(String(employee._id))) return;
 
       const hasListedBank = Boolean(person.accountNumber);
       const isBankOnRecord =
@@ -366,7 +385,6 @@ class PayPlanService {
           isRepeat(`${resolved.bank.bank_code}:${resolved.bank.account_number}`)
         ) {
           // Two spellings of a name on the same account are one person.
-          block("Listed twice");
           return;
         } else {
           line.bank = resolved.bank;
@@ -374,17 +392,15 @@ class PayPlanService {
             line.notes.push("⚠️ The bank could not confirm whose account this is");
           }
           line.bankChanged = Boolean(employee?.bank);
-          if (line.bankChanged) {
+          if (employee?.bank) {
             line.notes.push(
-              "⚠️ A different account from the one on record, which will be replaced"
+              `${NOT_ON_RECORD} (${employee.bank.bank_name} ••${employee.bank.account_number.slice(-4)})`
             );
           }
           if (!person.name && !employee) {
             line.name = resolved.bank.account_name;
           } else if (!namesOverlap(resolved.bank.account_name, line.name)) {
-            line.notes.push(
-              `⚠️ The bank has this account under ${resolved.bank.account_name}`
-            );
+            line.notes.push(`${HELD_UNDER}${resolved.bank.account_name}`);
           }
         }
       } else if (employee?.bank) {
@@ -393,22 +409,27 @@ class PayPlanService {
         block(
           employee
             ? "No bank details on record"
-            : "Not on your staff list, and no bank details given"
+            : "Not on your staff list, so I need a bank and account number"
         );
       }
 
       if (!employee) return;
 
       const id = String(employee._id);
-      if (unfinishedIds.has(id)) {
-        block("Has a salary payment that is not finished yet");
+      const earlier = unfinishedById.get(id);
+      if (earlier) {
+        block(
+          earlier.status === TransactionStatus.PENDING
+            ? `An earlier ${naira(earlier.amountInKobo)} is still on its way`
+            : `An earlier ${naira(earlier.amountInKobo)} ${STILL_WAITING}`
+        );
       }
       // The repeats worth stopping for: the same list sent twice in a day, and a salary
       // that has already gone out this month.
       const isSalary =
         line.onStaffList && line.salaryOnRecordKobo === line.amountKobo;
       if (paidToday.get(id)?.amounts.includes(line.amountKobo)) {
-        line.notes.push(`⚠️ Already paid ${naira(line.amountKobo)} today`);
+        line.notes.push(`${PAID_TODAY}${naira(line.amountKobo)} today`);
       } else if (isSalary && paidThisMonth.get(id)?.amounts.includes(line.amountKobo)) {
         line.notes.push(`⚠️ Already paid ${naira(line.amountKobo)} this month`);
       }
@@ -461,7 +482,7 @@ class PayPlanService {
   ) {
     if (people.length === 0) throw new BadRequestError("The list is empty");
     if (people.length > 100) {
-      throw new BadRequestError("A plan can pay at most 100 people");
+      throw new BadRequestError("At most 100 people can be paid at once");
     }
     const lines = await this.buildLines(people, readerSaysThousands);
     return this.saveDraft(context, lines, "list");
@@ -535,7 +556,7 @@ class PayPlanService {
     if (filter.firstN) lines = lines.slice(0, filter.firstN);
 
     if (lines.length === 0) {
-      throw new BadRequestError("Nobody on the plan fits that");
+      throw new BadRequestError("Nobody on that list fits that");
     }
 
     return this.saveDraft(context, lines, plan.source, plan.expiresAt);
@@ -545,7 +566,7 @@ class PayPlanService {
     const plan = Types.ObjectId.isValid(planId)
       ? await PayPlan.findOne({ _id: planId, chatId }).lean<IPayPlan>()
       : null;
-    if (!plan) throw new BadRequestError("That plan was not found");
+    if (!plan) throw new BadRequestError(NOT_FOUND);
     return plan;
   }
 
@@ -613,7 +634,7 @@ class PayPlanService {
       }).lean<IEmployee>();
       if (!employee) {
         throw new BadRequestError(
-          `${line.name} is no longer on record. Please send the details again.`
+          `${line.name} is no longer on record, so nothing was sent.`
         );
       }
 
@@ -621,7 +642,7 @@ class PayPlanService {
         line.bankChanged || !employee.bank || isSameAccount(employee.bank, line.bank);
       if (!isBankAsShown) {
         throw new BadRequestError(
-          `${line.name}'s bank details were changed after this was shown, so nothing was sent. Please send it again.`
+          `${line.name}'s bank details were changed after this was shown, so nothing was sent. Ask me again when you're ready.`
         );
       }
 
@@ -649,14 +670,31 @@ class PayPlanService {
     });
   }
 
+  /** What to say when a button is tapped on a plan that is no longer waiting to be paid. */
+  async whyNotWaiting(plan: IPayPlan) {
+    if (plan.status === PayPlanStatus.DRAFT) {
+      return "It's been over an hour, so I haven't sent this. Ask me again when you're ready.";
+    }
+    if (plan.status === PayPlanStatus.CANCELLED) {
+      const newer = await PayPlan.exists({ chatId: plan.chatId, _id: { $gt: plan._id } });
+      return newer
+        ? "That's an older one, so I haven't sent it. The latest is further down."
+        : "You cancelled this one, so nothing was sent.";
+    }
+    if (plan.status === PayPlanStatus.DONE) {
+      return "This one has already been paid. Nothing more was sent.";
+    }
+    return plan.status === PayPlanStatus.FAILED
+      ? "This one didn't start, so nothing was sent. Ask me again when you're ready."
+      : "This one is already being sent.";
+  }
+
   /**
    * Starts paying a plan. Only one caller gets past the status change, so a double tap
    * pays once. Amounts and people come from the stored plan, never from the chat.
    */
   async start(planId: string, chatId: number): Promise<IPayPlan> {
-    if (!Types.ObjectId.isValid(planId)) {
-      throw new BadRequestError("That plan was not found");
-    }
+    if (!Types.ObjectId.isValid(planId)) throw new BadRequestError(NOT_FOUND);
     const plan = await PayPlan.findOneAndUpdate(
       {
         _id: planId,
@@ -669,23 +707,20 @@ class PayPlanService {
     ).lean<IPayPlan>();
 
     if (!plan) {
-      const current = await this.findForChat(planId, chatId);
       throw new BadRequestError(
-        current.status === PayPlanStatus.DRAFT
-          ? "This plan is more than an hour old. Ask for it again and I will make a fresh one."
-          : current.status === PayPlanStatus.CANCELLED
-            ? "This plan was replaced or cancelled. Use the newest plan."
-            : "This plan has already been started."
+        await this.whyNotWaiting(await this.findForChat(planId, chatId))
       );
     }
 
     this.starting.add(String(plan._id));
     try {
       if (plan.mode !== bachsClient.mode) {
-        throw new BadRequestError("This plan was made in a different mode");
+        throw new BadRequestError(
+          "This one can't be sent any more. Ask me again when you're ready."
+        );
       }
       if (payableLines(plan).length === 0) {
-        throw new BadRequestError("Nobody on this plan can be paid");
+        throw new BadRequestError("Nobody on this one can be paid yet.");
       }
 
       const amountsKobo = await this.saveRecords(plan);
@@ -759,9 +794,10 @@ class PayPlanService {
     );
     const updated: IPayPlanLine[] = [];
     for (const line of lines) {
+      const salary = koboToNaira(line.amountKobo);
       const result = await Employee.updateOne(
-        { _id: line.employee, isDeleted: { $ne: true } },
-        { $set: { salary: koboToNaira(line.amountKobo) } }
+        { _id: line.employee, isDeleted: { $ne: true }, salary: { $ne: salary } },
+        { $set: { salary } }
       );
       if (result.modifiedCount > 0) updated.push(line);
     }

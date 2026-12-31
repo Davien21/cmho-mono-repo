@@ -15,6 +15,7 @@ import {
 } from "../transactions/transactions.types";
 import { freshBalance } from "./balance";
 import { matchEmployee, nameTokens } from "./matching";
+import { isCaution } from "./notes";
 import { IPayPlan, payableLines } from "./pay-plan.model";
 import payPlanService, {
   ChatContext,
@@ -26,14 +27,20 @@ import { naira } from "./format";
 import { IStaffChange, readyItems } from "./staff-change.model";
 import staffChangeService, { StaffChangeRequest } from "./staff-change.service";
 
+/** `said` is what the system itself told the user under the card, or instead of one. */
+export type ShownPlan = PlanTotals & { said?: string };
+
 export interface ChatActions {
   /** Puts the plan and its Pay button in front of the user. */
   showPlan(
     plan: IPayPlan,
     options?: { replacedCards?: number[]; showFullBank?: boolean }
-  ): Promise<PlanTotals>;
-  /** Puts a set of staff-list changes and its Confirm button in front of the user. */
-  showStaffChange(change: IStaffChange, replacedCards: number[]): Promise<void>;
+  ): Promise<ShownPlan>;
+  /**
+   * Puts a set of staff-list changes and its Confirm button in front of the user. False when
+   * none of them can be made, and so nothing was shown.
+   */
+  showStaffChange(change: IStaffChange, replacedCards: number[]): Promise<boolean>;
 }
 
 type Args = Record<string, any>;
@@ -98,7 +105,11 @@ export const tools: Anthropic.Tool[] = [
                 description: "Who it is about: the current name, or the name of the person to add.",
               },
               new_name: { type: "string" },
-              salary: { type: "number", description: "Monthly salary in naira, in full." },
+              salary: {
+                type: "number",
+                description:
+                  "Monthly salary in naira, exactly the number the user gave: 1500 is 1500, never 1500000. Only a written k or m is spelled out (150k is 150000).",
+              },
               position: { type: "string" },
               email: { type: "string" },
               bank_name: { type: "string" },
@@ -229,11 +240,23 @@ const describeState = (tx: ITransaction) => {
 const employeeName = (tx: ITransaction) =>
   (tx.employee as unknown as IEmployee | null)?.name ?? "Removed employee";
 
-const summarisePlan = (plan: IPayPlan, totals: PlanTotals) => {
+const summarisePlan = (plan: IPayPlan, totals: ShownPlan) => {
   const payable = payableLines(plan);
+  const wasShown = payable.length > 0;
+  const warnings = payable
+    .map((l) => ({ name: l.name, notes: l.notes.filter(isCaution) }))
+    .filter((entry) => entry.notes.length > 0);
   return {
     plan_id: String(plan._id),
-    shown_to_user: true,
+    shown_to_user: wasShown,
+    ...(wasShown
+      ? {}
+      : totals.said
+        ? { system_already_told_the_user: totals.said }
+        : {
+            nothing_was_shown:
+              "Nobody could be paid, so the user was shown nothing. Tell them why in one short sentence, or ask for what is missing.",
+          }),
     will_pay: payable.length,
     people_receive: naira(totals.salariesKobo),
     bank_charges: naira(totals.chargesKobo),
@@ -245,9 +268,10 @@ const summarisePlan = (plan: IPayPlan, totals: PlanTotals) => {
       .map((line) => ({ name: line.listedName, reason: line.blockedReason })),
     not_on_staff_list: payable.filter((l) => l.isNewPerson).map((l) => l.name),
     amounts: plan.lines.map((l) => `${l.name}: ${naira(l.amountKobo)}`),
-    warnings: payable
-      .map((l) => ({ name: l.name, notes: l.notes.filter((n) => n.startsWith("⚠️")) }))
-      .filter((entry) => entry.notes.length > 0),
+    // Raised with the user by the system itself, in the message under the card.
+    ...(wasShown && totals.said
+      ? { warnings_the_system_already_raised: warnings }
+      : { warnings }),
   };
 };
 
@@ -381,10 +405,16 @@ const proposeStaffChanges = async (
   }));
 
   const { change, replacedCards } = await staffChangeService.draft(context, requests);
-  await actions.showStaffChange(change, replacedCards);
+  const wasShown = await actions.showStaffChange(change, replacedCards);
 
   return {
-    shown_to_user: true,
+    shown_to_user: wasShown,
+    ...(wasShown
+      ? {}
+      : {
+          nothing_was_shown:
+            "None of this can be done, so the user was shown nothing. Tell them why in one short sentence, or ask for what is missing.",
+        }),
     waiting_for_confirm: readyItems(change).map((item) => `${item.action} ${item.name}`),
     cannot_do: change.items
       .filter((item) => item.blockedReason)
@@ -421,10 +451,13 @@ const draftPayRun = async (args: Args, context: ChatContext, actions: ChatAction
   const totals = await actions.showPlan(plan, { replacedCards });
 
   const multiplier = args.amounts_in_thousands ? 1000 : 1;
-  const wasCorrected = plan.lines.some(
-    (line, index) =>
-      line.amountKobo !== toKobo((people[index]?.written ?? 0) * multiplier)
-  );
+  // A row left out as a repeat shifts the rest, and then rows cannot be compared by place.
+  const wasCorrected =
+    plan.lines.length === people.length &&
+    plan.lines.some(
+      (line, index) =>
+        line.amountKobo !== toKobo((people[index]?.written ?? 0) * multiplier)
+    );
   return {
     ...summarisePlan(plan, totals),
     ...(wasCorrected
@@ -469,7 +502,7 @@ const showPlan = async (args: Args, context: ChatContext, actions: ChatActions) 
   const plan = args.plan_id
     ? await payPlanService.findForChat(String(args.plan_id), context.chatId)
     : await payPlanService.latestDraft(context.chatId);
-  if (!plan) throw new BadRequestError("There is no plan waiting to be paid");
+  if (!plan) throw new BadRequestError("Nothing is waiting to be paid");
 
   const totals = await actions.showPlan(plan, {
     showFullBank: Boolean(args.full_bank_details),
@@ -480,8 +513,9 @@ const showPlan = async (args: Args, context: ChatContext, actions: ChatActions) 
 const isEmpty = (value: unknown) => !Array.isArray(value) || value.length === 0;
 
 /**
- * True when a card went out and nothing in the result needs words from the model: no warning
- * and nobody left out. A shortfall is on the card already.
+ * True when a card went out and nothing in the result needs words from the model. Who cannot
+ * be paid and why is on the card, and so is a shortfall; a warning is raised by the system
+ * itself under the card.
  */
 export const cardSaysItAll = (
   name: string,
@@ -493,11 +527,7 @@ export const cardSaysItAll = (
     return isEmpty(result.cannot_do) && isEmpty(result.notes);
   }
   if (!["draft_pay_run", "draft_from_month", "narrow_plan"].includes(name)) return false;
-  return (
-    isEmpty(result.cannot_pay) &&
-    isEmpty(result.warnings) &&
-    !result.left_out_because_removed_from_employees
-  );
+  return isEmpty(result.warnings) && !result.left_out_because_removed_from_employees;
 };
 
 export const runTool = async (

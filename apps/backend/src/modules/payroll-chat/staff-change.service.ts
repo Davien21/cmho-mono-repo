@@ -10,6 +10,7 @@ import transactionsService from "../transactions/transactions.service";
 import { MAX_SALARY_KOBO, MIN_SALARY_KOBO } from "../transfers/payroll.service";
 import { naira } from "./format";
 import { matchEmployee, namesOverlap } from "./matching";
+import { HELD_UNDER, oneOf } from "./notes";
 import payPlanService, { ChatContext } from "./pay-plan.service";
 import {
   IStaffChange,
@@ -42,7 +43,7 @@ export interface StaffChangeOutcome {
 }
 
 const UNFINISHED_PAYMENT =
-  "Has a salary payment that is not finished. Pay it again or return it first.";
+  "An earlier payment to them isn't finished. If it didn't go through, tap Try again or Cancel on it first.";
 
 const unfinishedEmployeeIds = async () => {
   const unfinished = bachsClient.isConfigured
@@ -83,8 +84,7 @@ class StaffChangeService {
     if (!item.name) return block("No name given");
     const match = matchEmployee(item.name, undefined, employees);
     if (match.kind === "unclear") {
-      const names = match.candidates.map((e) => e.name).join(", ");
-      return block(`More than one person matches: ${names}. Say which one.`);
+      return block(`Could be ${oneOf(match.candidates.map((e) => e.name))}`);
     }
 
     if (request.action === "add") {
@@ -101,7 +101,7 @@ class StaffChangeService {
         return block("No salary given");
       }
     } else {
-      if (match.kind !== "found") return block("Not on the staff list");
+      if (match.kind !== "found") return block("Not on your staff list");
       item.employee = match.employee._id;
       item.name = match.employee.name;
       item.salaryBefore = match.employee.salary;
@@ -131,7 +131,7 @@ class StaffChangeService {
       }
       const holder = item.set.bank.account_name;
       if (!namesOverlap(holder, item.set.name ?? item.name)) {
-        item.notes.push(`⚠️ The bank has this account under ${holder}`);
+        item.notes.push(`${HELD_UNDER}${holder}`);
       }
     } else if (request.bankName) {
       return block("A bank was given without an account number");
@@ -205,6 +205,20 @@ class StaffChangeService {
     return Boolean(cancelled);
   }
 
+  /** What to say when Confirm or Cancel is tapped on changes that are no longer waiting. */
+  async whyNotWaiting(changeId: string, chatId: number) {
+    const change = Types.ObjectId.isValid(changeId)
+      ? await StaffChange.findOne({ _id: changeId, chatId }).select("status").lean()
+      : null;
+    if (!change) return "I can't find that one any more, so nothing was changed.";
+    if (change.status === StaffChangeStatus.DRAFT) {
+      return "It's been over an hour, so I haven't changed anything. Ask me again when you're ready.";
+    }
+    return change.status === StaffChangeStatus.CANCELLED
+      ? "That one's already cancelled, so nothing was changed."
+      : "That's already done.";
+  }
+
   /** Why one change cannot be made now, or null once it has been made. */
   private async applyItem(
     item: IStaffChangeItem,
@@ -253,11 +267,7 @@ class StaffChangeService {
           { new: true }
         ).lean<IStaffChange>()
       : null;
-    if (!change) {
-      throw new BadRequestError(
-        "These changes are no longer waiting. Ask for them again and I will show a fresh card."
-      );
-    }
+    if (!change) throw new BadRequestError(await this.whyNotWaiting(changeId, chatId));
 
     const outcome: StaffChangeOutcome = { done: [], notDone: [] };
     const unfinishedIds = await unfinishedEmployeeIds();

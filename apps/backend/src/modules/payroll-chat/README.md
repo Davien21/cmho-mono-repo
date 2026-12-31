@@ -64,6 +64,14 @@ list. A different bank account for someone on record replaces the one on record,
 on the card. People paid from a list get a placeholder email (`payroll+<id>@cmho.xyz`) when none
 is given, because Bachs needs one to open an account.
 
+## Who says what
+
+Anything about money that must be said the same way every time is said by the system in fixed
+words, not by the model: the message with the button, a warning under it ("One thing before
+you pay: …"), results, the questions after a payment, and every refusal on a button tap. The
+model asks for what is missing and answers questions. What the system said is kept in the
+conversation as a `[System note]`, so the model reads it as the system's words and not its own.
+
 ## What keeps replies quick
 
 - Typed text and voice notes are worked on half a second after they arrive. Photos and files
@@ -91,6 +99,7 @@ finished payment logs its stages (`Pay plan … salaries`).
 | `matching.ts`             | Matching listed names to employees and bank names to banks.     |
 | `plan-card.ts`            | The text and buttons of plan, staff and result messages.        |
 | `plan-pdf.ts`             | The PDF table sent for plans of more than five people.          |
+| `notes.ts`                | How the warnings under a person begin, shared by the two above. |
 | `staff-change.service.ts` | Adding, changing and removing staff, applied on a Confirm tap.  |
 | `voice.ts`                | Writing down voice notes.                                       |
 | `balance.ts`              | The balance, asked for early and reused within one reply.       |
