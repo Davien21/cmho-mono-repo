@@ -47,7 +47,11 @@ class BanksService {
       );
     }
 
-    return { account_number: accountNumber, account_name: accountName };
+    return {
+      account_number: accountNumber,
+      account_name: accountName,
+      unconfirmed: true,
+    };
   }
 }
 

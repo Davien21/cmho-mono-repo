@@ -9,7 +9,8 @@ type Unit = "naira" | "thousands";
 const evidenceFrom = (written: number, salary: number | null): Unit | null => {
   if (!salary) return null;
   const asNaira = isNear(written, salary);
-  const asThousands = isNear(written * 1000, salary);
+  const asThousands =
+    written < IMPLAUSIBLE_SHORTHAND && isNear(written * 1000, salary);
   if (asNaira === asThousands) return null;
   return asNaira ? "naira" : "thousands";
 };
@@ -36,11 +37,10 @@ export const resolveWrittenAmounts = (
 
   return rows.map((row, index) => {
     let unit = evidence[index] ?? listUnit;
-    if (!evidence[index]) {
-      // No record to go by: nobody writes 1,500 to mean 1.5 million, or 50 to mean fifty naira.
-      if (row.written >= IMPLAUSIBLE_SHORTHAND) unit = "naira";
-      else if (row.written < MIN_NAIRA) unit = "thousands";
-    }
+    // Nobody writes 1,500 to mean 1.5 million, whatever the person earns, or 50 to mean
+    // fifty naira when there is no record to go by.
+    if (row.written >= IMPLAUSIBLE_SHORTHAND) unit = "naira";
+    else if (!evidence[index] && row.written < MIN_NAIRA) unit = "thousands";
     return unit === "thousands" ? row.written * 1000 : row.written;
   });
 };

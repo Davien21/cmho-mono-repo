@@ -19,6 +19,8 @@ export interface IAPIResponse<T> {
 export interface VerifiedBankAccount {
   account_number: string;
   account_name: string;
+  /** The bank has no name lookup, so the name is the one that was typed. */
+  unconfirmed?: boolean;
 }
 
 export enum ESortOrder {

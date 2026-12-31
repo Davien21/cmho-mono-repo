@@ -8,7 +8,8 @@ const { Schema, model } = mongoose;
 const OPEN_FOR_MS = 10 * 60 * 1000;
 const CONFIRM_WITHIN_MS = 5 * 60 * 1000;
 const MAX_WRONG_TRIES = 5;
-const BLOCK_FOR_MS = 15 * 60 * 1000;
+// Each block in a row lasts longer, so guessing a few at a time for days gets nowhere.
+const BLOCK_FOR_MS = [15 * 60 * 1000, 60 * 60 * 1000, 24 * 60 * 60 * 1000];
 const HASH_ROUNDS = 10;
 
 interface IPayrollChatPin {
@@ -17,8 +18,12 @@ interface IPayrollChatPin {
   candidateHash?: string | null;
   candidateAt?: Date | null;
   wrongTries: number;
+  /** Blocks since the last right PIN. */
+  blocks: number;
   blockedUntil?: Date | null;
   openUntil?: Date | null;
+  /** When the locked chat last asked for the PIN. Null until it has. */
+  askedAt?: Date | null;
 }
 
 const pinSchema = new Schema<IPayrollChatPin>(
@@ -28,8 +33,10 @@ const pinSchema = new Schema<IPayrollChatPin>(
     candidateHash: { type: String, default: null },
     candidateAt: { type: Date, default: null },
     wrongTries: { type: Number, default: 0 },
+    blocks: { type: Number, default: 0 },
     blockedUntil: { type: Date, default: null },
     openUntil: { type: Date, default: null },
+    askedAt: { type: Date, default: null },
   },
   { timestamps: true }
 );
@@ -37,6 +44,13 @@ const pinSchema = new Schema<IPayrollChatPin>(
 const PayrollChatPin = model<IPayrollChatPin>("PayrollChatPin", pinSchema);
 
 export type PinStatus = "unset" | "confirming" | "blocked" | "locked" | "open";
+
+export type PinCheck =
+  | { result: "open" }
+  /** Sent before the chat had asked for the PIN, and not the PIN: an ordinary message. */
+  | { result: "not_a_try" }
+  | { result: "wrong"; triesLeft: number }
+  | { result: "blocked"; forMs: number; isNew: boolean };
 
 export const PIN_PATTERN = /^\d{4,6}$/;
 
@@ -105,28 +119,88 @@ class PinService {
     return matches;
   }
 
-  async verify(userId: number, pin: string): Promise<{ ok: boolean; triesLeft: number }> {
-    const saved = await PayrollChatPin.findOne({ userId }).lean();
-    if (saved?.hash && (await bcrypt.compare(pin, saved.hash))) {
-      await PayrollChatPin.updateOne(
-        { userId },
-        { $set: { wrongTries: 0, openUntil: new Date(Date.now() + OPEN_FOR_MS) } }
-      );
-      return { ok: true, triesLeft: MAX_WRONG_TRIES };
-    }
+  /** Notes that the locked chat has asked for the PIN, so what follows is an answer to it. */
+  markAsked(userId: number) {
+    return PayrollChatPin.updateOne(
+      { userId, askedAt: null },
+      { $set: { askedAt: new Date() } }
+    );
+  }
 
-    const wrongTries = (saved?.wrongTries ?? 0) + 1;
-    const isBlocked = wrongTries >= MAX_WRONG_TRIES;
+  async isPin(userId: number, text: string) {
+    const saved = await PayrollChatPin.findOne({ userId }).select("hash").lean();
+    return Boolean(saved?.hash) && bcrypt.compare(text, saved!.hash!);
+  }
+
+  async blockedForMs(userId: number) {
+    const saved = await PayrollChatPin.findOne({ userId }).select("blockedUntil").lean();
+    return Math.max(0, (saved?.blockedUntil?.getTime() ?? 0) - Date.now());
+  }
+
+  private async open(userId: number): Promise<PinCheck> {
     await PayrollChatPin.updateOne(
       { userId },
       {
         $set: {
-          wrongTries: isBlocked ? 0 : wrongTries,
-          blockedUntil: isBlocked ? new Date(Date.now() + BLOCK_FOR_MS) : null,
+          wrongTries: 0,
+          blocks: 0,
+          askedAt: null,
+          openUntil: new Date(Date.now() + OPEN_FOR_MS),
         },
       }
     );
-    return { ok: false, triesLeft: isBlocked ? 0 : MAX_WRONG_TRIES - wrongTries };
+    return { result: "open" };
+  }
+
+  private async block(userId: number): Promise<PinCheck> {
+    const saved = await PayrollChatPin.findOne({ userId }).lean();
+    // Null also matches a record saved before blocks were counted.
+    const blocks = saved?.blocks ?? null;
+    const forMs = BLOCK_FOR_MS[Math.min(blocks ?? 0, BLOCK_FOR_MS.length - 1)];
+    // Only one of several guesses arriving together starts the block.
+    const started = await PayrollChatPin.updateOne(
+      { userId, blocks, ...notBlocked() },
+      {
+        $set: { wrongTries: 0, blockedUntil: new Date(Date.now() + forMs) },
+        $inc: { blocks: 1 },
+      }
+    );
+    return started.modifiedCount > 0
+      ? { result: "blocked", forMs, isNew: true }
+      : { result: "blocked", forMs: await this.blockedForMs(userId), isNew: false };
+  }
+
+  /**
+   * Checks a PIN sent to a locked chat. A try is counted before it is compared, in one
+   * database step, so guesses sent in a burst cannot all read the same count.
+   */
+  async verify(userId: number, pin: string): Promise<PinCheck> {
+    const unasked = await PayrollChatPin.findOneAndUpdate(
+      { userId, hash: { $ne: null }, askedAt: null },
+      { $set: { askedAt: new Date() } }
+    ).lean();
+    if (unasked) {
+      return (await bcrypt.compare(pin, unasked.hash!))
+        ? this.open(userId)
+        : { result: "not_a_try" };
+    }
+
+    const counted = await PayrollChatPin.findOneAndUpdate(
+      {
+        userId,
+        hash: { $ne: null },
+        wrongTries: { $lt: MAX_WRONG_TRIES },
+        ...notBlocked(),
+      },
+      { $inc: { wrongTries: 1 } },
+      { new: true }
+    ).lean();
+    if (!counted) return this.block(userId);
+
+    if (await bcrypt.compare(pin, counted.hash!)) return this.open(userId);
+    return counted.wrongTries >= MAX_WRONG_TRIES
+      ? this.block(userId)
+      : { result: "wrong", triesLeft: MAX_WRONG_TRIES - counted.wrongTries };
   }
 
   /**
@@ -147,6 +221,10 @@ class PinService {
     return cleared;
   }
 }
+
+const notBlocked = () => ({
+  $or: [{ blockedUntil: null }, { blockedUntil: { $lte: new Date() } }],
+});
 
 const pinService = new PinService();
 

@@ -3,9 +3,10 @@ import { env } from "../../config/env";
 import logger from "../../config/logger";
 import banksService from "../banks/banks.service";
 import { Transaction } from "../transactions/transactions.model";
+import { TransactionStatus } from "../transactions/transactions.types";
 import payrollService from "../transfers/payroll.service";
 import { askForBalance, freshBalance } from "./balance";
-import { IPayPlan, PayPlan, PayPlanStatus } from "./pay-plan.model";
+import { IPayPlan, payableLines, PayPlan, PayPlanStatus } from "./pay-plan.model";
 import payPlanService from "./pay-plan.service";
 import payrollChatAgent, { canRead, UserFile } from "./payroll-chat.agent";
 import {
@@ -14,12 +15,13 @@ import {
   PayrollChatState,
 } from "./payroll-chat.model";
 import { ChatActions } from "./payroll-chat.tools";
-import { naira, seconds } from "./format";
+import { naira, people, seconds } from "./format";
 import pinService, { PIN_PATTERN, PinStatus } from "./pin.service";
 import staffChangeService from "./staff-change.service";
 import { renderPlanPdf } from "./plan-pdf";
 import {
   addOfferButtons,
+  renderAdded,
   LONG_PLAN,
   planButtons,
   progressOf,
@@ -60,6 +62,10 @@ const QUIET_AFTER_RETURN_MS = 2 * 60 * 1000;
 const RESULT_CHECK_MS = 8000;
 
 const HELD_WHILE_LOCKED = 10;
+const STRANGER_REPLY_GAP_MS = 60 * 1000;
+const TAP_REMEMBERED_MS = 10 * 60 * 1000;
+// Telegram refuses a message of more than 4096 characters.
+const REPLY_LIMIT = 3900;
 
 const nameOf = (message: TelegramMessage) => message.from?.first_name?.trim() || "there";
 
@@ -68,8 +74,36 @@ const pinPrompt = (status: Exclude<PinStatus, "open">, name: string) =>
     unset: `Hi ${name}, nice to meet you. Before we start, let's secure this chat. Pick a PIN of 4 to 6 digits and send it to me.`,
     confirming: "Thanks. Send it once more so I know I've got it right.",
     locked: `Welcome back, ${name}. Your PIN, please.`,
-    blocked: "Too many wrong tries. Please try again in 15 minutes.",
+    blocked: "Too many wrong tries. Please try again later.",
   })[status];
+
+const howLong = (ms: number) => {
+  const minutes = Math.max(1, Math.ceil(ms / 60_000));
+  if (minutes < 60) return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+  const hours = Math.ceil(minutes / 60);
+  return `${hours} ${hours === 1 ? "hour" : "hours"}`;
+};
+
+const blockedWords = (ms: number) =>
+  `Too many wrong tries. Please try again in ${howLong(ms)}.`;
+
+const splitReply = (text: string) => {
+  const parts: string[] = [];
+  let current = "";
+  for (const line of text.split("\n")) {
+    if (current && current.length + line.length + 1 > REPLY_LIMIT) {
+      parts.push(current);
+      current = "";
+    }
+    current = current ? `${current}\n${line}` : line;
+    while (current.length > REPLY_LIMIT) {
+      parts.push(current.slice(0, REPLY_LIMIT));
+      current = current.slice(REPLY_LIMIT);
+    }
+  }
+  if (current.trim()) parts.push(current);
+  return parts;
+};
 
 const WHAT_NEXT = "What would you like to do today?";
 
@@ -108,19 +142,22 @@ const isAllowed = async (userId: number) => {
   return Boolean(member && allowedPhones().has(member.phone));
 };
 
+// The payment company is never named to the user.
 const messageOf = (error: unknown) =>
   (error as { isOperational?: boolean }).isOperational
-    ? (error as Error).message
+    ? (error as Error).message.replace(/\bBachs\b/g, "the payment service")
     : "Sorry, something went wrong on my side and nothing new was sent. Please try again.";
 
 class PayrollChatBot {
   private queues = new Map<number, Promise<void>>();
+  private gates = new Map<number, Promise<void>>();
+  private turnedAwayAt = new Map<number, number>();
+  private tappedWhileLockedAt = new Map<number, number>();
   private gathering = new Map<
     number,
     { messages: TelegramMessage[]; timer: NodeJS.Timeout; receivedAt: number }
   >();
   private heldWhileLocked = new Map<number, TelegramMessage[]>();
-  private lastReturnAt = 0;
   private lastResultCheckAt = 0;
   private lastWatchAt = 0;
   // While a payment started or moved in the last two minutes, its result is looked for every
@@ -167,12 +204,26 @@ class PayrollChatBot {
     const userId = message.from?.id;
     if (message.chat.type !== "private" || !userId) return;
 
-    this.admit(message, userId)
-      .then(async (isIn) => {
-        if (!isIn || message.contact) return;
+    // One message at a time through the door and the PIN, so a burst of guesses is counted
+    // guess by guess.
+    const next = (this.gates.get(chatId) ?? Promise.resolve())
+      .then(async () => {
+        if (!(await this.admit(message, userId)) || message.contact) return;
         if (await this.passPin(message, userId)) this.gather(chatId, userId, message);
       })
-      .catch((error) => logger.error(`Payroll chat ${chatId}: ${error}`));
+      .catch((error) => logger.error(`Payroll chat ${chatId}: ${error}`))
+      .finally(() => {
+        if (this.gates.get(chatId) === next) this.gates.delete(chatId);
+      });
+    this.gates.set(chatId, next);
+  }
+
+  /** Tells the people named in TELEGRAM_ALLOWED_USER_IDS about something another person did. */
+  private async tellOwners(words: string, exceptUserId: number) {
+    for (const ownerId of allowedUserIds()) {
+      if (ownerId === exceptUserId) continue;
+      await telegramClient.sendMessage(ownerId, words).catch(() => undefined);
+    }
   }
 
   // People get in by sharing their own phone number, which Telegram vouches for. A typed
@@ -191,6 +242,10 @@ class PayrollChatBot {
           { upsert: true }
         );
         logger.info(`Payroll chat let in Telegram user ${userId} by phone`);
+        await this.tellOwners(
+          `${nameOf(message)} (number ending ${phone.slice(-4)}) now has access to this payroll chat.`,
+          userId
+        );
         const pinStatus = await pinService.status(userId);
         await telegramClient.sendMessage(
           chatId,
@@ -204,6 +259,12 @@ class PayrollChatBot {
     }
 
     logger.info(`Payroll chat turned away Telegram user ${userId}`);
+    // A stranger who keeps writing gets one answer a minute, not one per message.
+    const lastAnswer = this.turnedAwayAt.get(userId) ?? 0;
+    if (!contact && Date.now() - lastAnswer < STRANGER_REPLY_GAP_MS) return false;
+    if (this.turnedAwayAt.size > 1000) this.turnedAwayAt.clear();
+    this.turnedAwayAt.set(userId, Date.now());
+
     const typedANumber = /^\+?[\d\s-]{10,}$/.test((message.text ?? "").trim());
     const words = contact
       ? contact.user_id === userId
@@ -232,28 +293,40 @@ class PayrollChatBot {
   private async passPin(message: TelegramMessage, userId: number) {
     const chatId = message.chat.id;
     const status = await pinService.status(userId);
+    const text = (message.text ?? "").trim();
+    const pin = PIN_PATTERN.test(text) ? text : null;
+    const forget = () => telegramClient.deleteMessage(chatId, message.message_id);
+
     if (status === "open") {
+      // The PIN sent a second time must not reach the model or stay in the chat.
+      if (pin && (await pinService.isPin(userId, pin))) {
+        await forget();
+        return false;
+      }
       await pinService.touch(userId);
       return true;
     }
 
-    const text = (message.text ?? "").trim();
-    const pin = PIN_PATTERN.test(text) ? text : null;
-    if (pin) await telegramClient.deleteMessage(chatId, message.message_id);
     const name = nameOf(message);
     const say = (words: string) => telegramClient.sendMessage(chatId, words);
+    const hold = () => {
+      const held = this.heldWhileLocked.get(chatId) ?? [];
+      this.heldWhileLocked.set(chatId, [...held, message].slice(-HELD_WHILE_LOCKED));
+    };
 
     if (status === "blocked") {
-      await say(pinPrompt("blocked", name));
+      if (pin) await forget();
+      await say(blockedWords(await pinService.blockedForMs(userId)));
       return false;
     }
 
     if (!pin) {
-      const held = this.heldWhileLocked.get(chatId) ?? [];
-      this.heldWhileLocked.set(chatId, [...held, message].slice(-HELD_WHILE_LOCKED));
+      hold();
+      if (status === "locked") await pinService.markAsked(userId);
       await say(pinPrompt(status, name));
       return false;
     }
+    if (status !== "locked") await forget();
 
     if (status === "unset") {
       const refusal = await pinService.propose(userId, pin);
@@ -273,16 +346,41 @@ class PayrollChatBot {
       return false;
     }
 
-    const { ok, triesLeft } = await pinService.verify(userId, pin);
-    if (!ok) {
+    const check = await pinService.verify(userId, pin);
+    // A number sent before the chat had asked for the PIN is an amount, not a guess.
+    if (check.result === "not_a_try") {
+      hold();
+      await say(pinPrompt("locked", name));
+      return false;
+    }
+    await forget();
+
+    if (check.result === "wrong") {
+      const { triesLeft } = check;
       await say(
-        triesLeft > 0
-          ? `That's not it. You have ${triesLeft} more ${triesLeft === 1 ? "try" : "tries"}.`
-          : pinPrompt("blocked", name)
+        `That's not it. You have ${triesLeft} more ${triesLeft === 1 ? "try" : "tries"}.`
       );
       return false;
     }
-    if (!this.releaseHeld(chatId, userId)) await say(`Thanks. ${WHAT_NEXT}`);
+    if (check.result === "blocked") {
+      await say(blockedWords(check.forMs));
+      if (check.isNew) {
+        await this.tellOwners(
+          `${name} was locked out of this payroll chat for ${howLong(check.forMs)} after too many wrong PINs.`,
+          userId
+        );
+      }
+      return false;
+    }
+
+    if (this.releaseHeld(chatId, userId)) return false;
+    const tappedAt = this.tappedWhileLockedAt.get(chatId) ?? 0;
+    this.tappedWhileLockedAt.delete(chatId);
+    await say(
+      Date.now() - tappedAt < TAP_REMEMBERED_MS
+        ? "Thanks. Tap the button again to continue."
+        : `Thanks. ${WHAT_NEXT}`
+    );
     return false;
   }
 
@@ -352,6 +450,18 @@ class PayrollChatBot {
       return;
     }
 
+    const hasSomethingToRead = messages.some(
+      (message) =>
+        message.photo || message.document || message.voice || message.audio
+    );
+    if (!typed && !hasSomethingToRead) {
+      await telegramClient.sendMessage(
+        chatId,
+        "I can read text, photos, PDFs and voice notes. Please send it one of those ways."
+      );
+      return;
+    }
+
     const typing = setInterval(
       () => void telegramClient.showTyping(chatId),
       TYPING_REFRESH_MS
@@ -370,7 +480,9 @@ class PayrollChatBot {
         { text, files, userName: messages[0].from?.first_name },
         this.actionsFor(chatId)
       );
-      if (answer) await telegramClient.sendMessage(chatId, answer);
+      for (const part of splitReply(answer)) {
+        await telegramClient.sendMessage(chatId, part);
+      }
       logger.info(
         `Payroll chat reply: ${seconds(Date.now() - receivedAt)} from the message (waited ${seconds(startedAt - receivedAt)}, voice ${seconds(heardAt - startedAt)}, files ${seconds(readAt - heardAt)}, answer ${seconds(Date.now() - readAt)})`
       );
@@ -460,7 +572,8 @@ class PayrollChatBot {
     return {
       showPlan: async (plan, options = {}) => {
         const totals = await payPlanService.totals(plan);
-        const isDraft = plan.status === PayPlanStatus.DRAFT;
+        const isDraft =
+          plan.status === PayPlanStatus.DRAFT && plan.expiresAt > new Date();
         const oldCards = [...(options.replacedCards ?? [])];
         if (isDraft && plan.cardMessageId) oldCards.push(plan.cardMessageId);
         for (const messageId of oldCards) {
@@ -532,11 +645,15 @@ class PayrollChatBot {
     const pinStatus = await pinService.status(userId);
     if (pinStatus !== "open") {
       await telegramClient.answerCallback(callbackId, "Please enter your PIN first.");
+      this.tappedWhileLockedAt.set(chatId, Date.now());
+      if (pinStatus === "locked") await pinService.markAsked(userId);
       await telegramClient.sendMessage(
         chatId,
         pinStatus === "locked"
           ? "Please enter your PIN so we can continue."
-          : pinPrompt(pinStatus, firstName.trim() || "there")
+          : pinStatus === "blocked"
+            ? blockedWords(await pinService.blockedForMs(userId))
+            : pinPrompt(pinStatus, firstName.trim() || "there")
       );
       return;
     }
@@ -546,22 +663,15 @@ class PayrollChatBot {
     await telegramClient.answerCallback(callbackId);
 
     try {
-      if (action === "pay") await this.pay(chatId, id, message.message_id);
+      if (action === "pay") await this.pay(chatId, userId, firstName, id, message.message_id);
       else if (action === "cancel") await this.cancel(chatId, id, message.message_id);
       else if (action === "retry") await this.retry(chatId, id, message.message_id);
       else if (action === "return") await this.returnMoney(chatId, id, message.message_id);
       else if (action === "staff") await this.applyStaffChange(chatId, id, message.message_id);
       else if (action === "addstaff") {
-        const names = await payPlanService.addNewPeopleToStaff(id, chatId);
+        const added = await payPlanService.addNewPeopleToStaff(id, chatId);
         await telegramClient.removeButtons(chatId, message.message_id);
-        await this.tell(
-          chatId,
-          names.length === 1
-            ? `Done. ${names[0]} has been added.`
-            : names.length > 1
-              ? `Done. ${names.length} people have been added.`
-              : "They are already on your staff list."
-        );
+        await this.tell(chatId, renderAdded(added));
       } else if (action === "setsalary") {
         const lines = await payPlanService.updateSalariesFromPlan(id, chatId);
         await telegramClient.removeButtons(chatId, message.message_id);
@@ -585,7 +695,13 @@ class PayrollChatBot {
     }
   }
 
-  private async pay(chatId: number, planId: string, cardMessageId: number) {
+  private async pay(
+    chatId: number,
+    userId: number,
+    firstName: string,
+    planId: string,
+    cardMessageId: number
+  ) {
     const removeButtons = () =>
       telegramClient.removeButtons(chatId, cardMessageId).catch(() => undefined);
     const tappedAt = Date.now();
@@ -612,6 +728,13 @@ class PayrollChatBot {
       progressMessageId: status.message_id,
       lastProgress: SENDING,
     });
+
+    const lines = payableLines(plan);
+    const sumKobo = lines.reduce((sum, line) => sum + line.amountKobo, 0);
+    await this.tellOwners(
+      `${firstName.trim() || "Someone"} started a payment of ${naira(sumKobo)} to ${people(lines.length)} from this payroll chat.`,
+      userId
+    );
   }
 
   private async cancel(chatId: number, planId: string, cardMessageId: number) {
@@ -625,8 +748,8 @@ class PayrollChatBot {
 
   private async applyStaffChange(chatId: number, changeId: string, cardMessageId: number) {
     try {
-      const change = await staffChangeService.apply(changeId, chatId);
-      await telegramClient.sendMessage(chatId, renderStaffDone(change));
+      const outcome = await staffChangeService.apply(changeId, chatId);
+      await telegramClient.sendMessage(chatId, renderStaffDone(outcome));
     } finally {
       await telegramClient.removeButtons(chatId, cardMessageId).catch(() => undefined);
     }
@@ -661,13 +784,9 @@ class PayrollChatBot {
     const plan = await this.planOf(transactionId, chatId);
     if (!plan) return;
 
-    this.lastReturnAt = Date.now();
     const returned = await payrollService.returnFunds(transactionId);
     const progress = await this.progress(plan);
-    await telegramClient.editMessage(chatId, messageId, renderResult(progress), {
-      html: true,
-      buttons: resultButtons(progress),
-    });
+    await telegramClient.setButtons(chatId, messageId, resultButtons(progress));
     await telegramClient.sendMessage(
       chatId,
       returned
@@ -741,14 +860,41 @@ class PayrollChatBot {
       return;
     }
 
+    // Told first and marked done after, so a result that could not be sent is sent on the
+    // next pass instead of being lost. Someone who has blocked the bot cannot be told at all.
+    try {
+      const texts = renderResult(progress);
+      for (const [index, text] of texts.entries()) {
+        const isLast = index === texts.length - 1;
+        await this.tell(plan.chatId, text, isLast ? resultButtons(progress) : undefined);
+      }
+    } catch (error) {
+      // 403: the bot was blocked. 400: Telegram will never take this message, so say the
+      // little that is certain. Anything else may pass next time.
+      const status = (error as { status?: number }).status;
+      if (status !== 403 && status !== 400) throw error;
+      logger.error(`Pay plan ${plan._id}: the result could not be delivered: ${error}`);
+      if (status === 400) {
+        await telegramClient.sendMessage(
+          plan.chatId,
+          `That payment has finished: ${progress.paid.length} of ${progress.total} were paid. I could not show the details here, so please check the portal.`
+        );
+      }
+    }
     await payPlanService.update(plan._id, { status: PayPlanStatus.DONE });
     if (plan.progressMessageId) {
       await telegramClient.deleteMessage(plan.chatId, plan.progressMessageId);
     }
-    await this.tell(plan.chatId, renderResult(progress), resultButtons(progress));
     await this.logPaymentTimes(plan).catch(() => undefined);
 
     const paidIds = progress.paid.map((tx) => String(tx.employee._id));
+    await this.ask(plan, paidIds).catch((error) =>
+      logger.error(`Pay plan ${plan._id}: could not ask what to keep: ${error}`)
+    );
+  }
+
+  /** After a payment: whether to add new people to staff, and whether to update salaries. */
+  private async ask(plan: IPayPlan, paidIds: string[]) {
     const newPeople = await payPlanService.newPeopleToOffer(plan, paidIds);
     if (newPeople.length > 0) {
       await this.tell(
@@ -813,9 +959,14 @@ class PayrollChatBot {
     if (before === null || availableKobo <= before) return;
 
     // A returned salary or a payment still settling also moves the balance up.
+    // Read from the payments, so a salary returned on the portal or just before a restart
+    // counts too.
+    const justReturned = await Transaction.exists({
+      status: TransactionStatus.REVERSED,
+      updatedAt: { $gte: new Date(Date.now() - QUIET_AFTER_RETURN_MS) },
+    });
     const isOwnDoing =
-      Date.now() - this.lastReturnAt < QUIET_AFTER_RETURN_MS ||
-      (await payPlanService.payingPlans()).length > 0;
+      Boolean(justReturned) || (await payPlanService.payingPlans()).length > 0;
     if (isOwnDoing) return;
 
     const chats = await PayrollChat.find().select("chatId userId").lean();

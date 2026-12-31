@@ -176,7 +176,7 @@ export const tools: Anthropic.Tool[] = [
   {
     name: "draft_from_month",
     description:
-      "Makes a pay plan that pays everyone exactly what they were paid in an earlier month, and shows it with a Pay button. Without `month` it uses last month.",
+      "Makes a pay plan that pays each person on the staff list what they were paid in an earlier month, and shows it with a Pay button. Without `month` it uses last month. People paid that month who are not staff are left out.",
     input_schema: {
       type: "object",
       properties: { month: MONTH, nothing_to_add: NOTHING_TO_ADD },
@@ -186,7 +186,7 @@ export const tools: Anthropic.Tool[] = [
   {
     name: "narrow_plan",
     description:
-      "Makes a smaller plan from an existing one and shows it with a Pay button: only amounts in a range, only the first few people, only some names, or everyone except some names.",
+      "Makes a smaller plan from one that is still waiting to be paid and shows it with a Pay button: only amounts in a range, only the first few people, only some names, or everyone except some names.",
     input_schema: {
       type: "object",
       properties: {

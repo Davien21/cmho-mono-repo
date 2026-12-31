@@ -12,6 +12,7 @@ import {
   payableLines,
 } from "./pay-plan.model";
 import type { PlanTotals } from "./pay-plan.service";
+import type { StaffChangeOutcome } from "./staff-change.service";
 import {
   IStaffChange,
   IStaffChangeItem,
@@ -21,6 +22,13 @@ import type { InlineKeyboard } from "./telegram.client";
 
 const MESSAGE_LIMIT = 3800;
 const BUTTON_NAME_LIMIT = 18;
+// Past these a message stops being readable in a chat, and Telegram refuses the longest.
+const MAX_BLOCKED_ROWS = 20;
+const MAX_OFFER_ROWS = 30;
+const MAX_RESULT_BUTTON_ROWS = 10;
+
+const andMore = (shown: number, total: number) =>
+  total > shown ? [`…and ${total - shown} more`] : [];
 const TEST_MODE = "<i>Test mode: no real money moves.</i>";
 
 const bankLine = (line: IPayPlanLine, showFullBank: boolean) => {
@@ -32,10 +40,13 @@ const bankLine = (line: IPayPlanLine, showFullBank: boolean) => {
   return `${line.bank.bank_name} ${number}${holder}`;
 };
 
+const cautionsOf = (line: IPayPlanLine) =>
+  line.notes.filter((note) => note.startsWith("⚠️"));
+
 // Only what could be a mistake is shown under a person: a warning, or an amount that is not
 // the salary on record. Everything else made the card long to read.
 const warningsOf = (line: IPayPlanLine) => [
-  ...line.notes.filter((note) => note.startsWith("⚠️")),
+  ...cautionsOf(line),
   ...(differsFromSalary(line)
     ? [`Salary on record is ${naira(line.salaryOnRecordKobo ?? 0)}`]
     : []),
@@ -66,11 +77,17 @@ const moneyLine = (totals: PlanTotals) => {
 const cantPayBlock = (plan: IPayPlan) => {
   const blocked = plan.lines.filter((line) => line.blockedReason);
   if (blocked.length === 0) return null;
-  const rows = blocked.map(
-    (line) =>
-      `• ${escapeHtml(line.listedName)}: ${escapeHtml(line.blockedReason ?? "")}`
-  );
-  return `<b>Can't pay yet</b>\n${rows.join("\n")}`;
+  const rows = blocked
+    .slice(0, MAX_BLOCKED_ROWS)
+    .map(
+      (line) =>
+        `• ${escapeHtml(line.listedName)}: ${escapeHtml(line.blockedReason ?? "")}`
+    );
+  return [
+    "<b>Can't pay yet</b>",
+    ...rows,
+    ...andMore(rows.length, blocked.length),
+  ].join("\n");
 };
 
 /** A longer list goes out as a PDF with a short summary under it. */
@@ -82,7 +99,7 @@ export const renderPlanSummary = (plan: IPayPlan, totals: PlanTotals) => {
   const flags = [
     count(
       "to check ⚠️",
-      payable.filter((line) => warningsOf(line).length > 0).length
+      payable.filter((line) => cautionsOf(line).length > 0).length
     ),
     count("can't be paid yet", plan.lines.length - payable.length),
   ].filter(Boolean);
@@ -199,7 +216,8 @@ const failureLine = (tx: PaidTransaction) => {
   return `${escapeHtml(tx.employee.name)}'s ${naira(tx.amountInKobo)} didn't go through. ${escapeHtml(reason)}.`;
 };
 
-export const renderResult = (progress: PlanProgress) => {
+/** One message, or several when many payments failed. */
+export const renderResult = (progress: PlanProgress): string[] => {
   const rows: string[] = [];
   const failures = [...progress.held, ...progress.notSent];
 
@@ -220,15 +238,30 @@ export const renderResult = (progress: PlanProgress) => {
       `${escapeHtml(tx.employee.name)}'s ${naira(tx.amountInKobo)} is back in your balance.`
     )
   );
+  if (progress.held.length > MAX_RESULT_BUTTON_ROWS) {
+    rows.push(
+      `The buttons below are for the first ${MAX_RESULT_BUTTON_ROWS}. The rest follow as you deal with these, or use the portal.`
+    );
+  }
 
-  return rows.join("\n");
+  const messages: string[] = [];
+  let current = "";
+  for (const row of rows) {
+    if (current && current.length + row.length + 1 > MESSAGE_LIMIT) {
+      messages.push(current);
+      current = "";
+    }
+    current = current ? `${current}\n${row}` : row;
+  }
+  if (current) messages.push(current);
+  return messages;
 };
 
 /** "Cancel" on a failed salary brings the money back to the balance. */
 export const resultButtons = (progress: PlanProgress): InlineKeyboard | undefined => {
   if (progress.held.length === 0) return undefined;
   const isOnlyOne = progress.held.length === 1;
-  return progress.held.map((tx) => {
+  return progress.held.slice(0, MAX_RESULT_BUTTON_ROWS).map((tx) => {
     const who = isOnlyOne ? "" : `: ${tx.employee.name.slice(0, BUTTON_NAME_LIMIT)}`;
     return [
       { text: `Try again${who}`, callback_data: `retry:${tx._id}` },
@@ -306,10 +339,15 @@ export const renderSalaryOffer = (lines: IPayPlanLine[]) => {
     const [line] = lines;
     return `${escapeHtml(line.name)} was paid ${naira(line.amountKobo)}, but the salary on record is ${naira(line.salaryOnRecordKobo ?? 0)}. Would you like to update it?`;
   }
-  const rows = lines.map(
-    (line) =>
-      `${escapeHtml(line.name)}: paid ${naira(line.amountKobo)}, salary ${naira(line.salaryOnRecordKobo ?? 0)}`
-  );
+  const rows = [
+    ...lines
+      .slice(0, MAX_OFFER_ROWS)
+      .map(
+        (line) =>
+          `${escapeHtml(line.name)}: paid ${naira(line.amountKobo)}, salary ${naira(line.salaryOnRecordKobo ?? 0)}`
+      ),
+    ...andMore(MAX_OFFER_ROWS, lines.length),
+  ];
   return `These were paid a different amount from their salary on record:\n${rows.join("\n")}\nWould you like to update their salaries? Tap below for all of them, or tell me which ones.`;
 };
 
@@ -333,7 +371,20 @@ export const renderSalariesUpdated = (lines: IPayPlanLine[]) =>
 export const renderAddOffer = (names: string[]) =>
   names.length === 1
     ? `Would you like to add ${escapeHtml(names[0])} to your staff list?`
-    : `Would you like to add these ${names.length} people to your staff list?\n${names.map(escapeHtml).join("\n")}`;
+    : `Would you like to add these ${names.length} people to your staff list?\n${[
+        ...names.slice(0, MAX_OFFER_ROWS).map(escapeHtml),
+        ...andMore(MAX_OFFER_ROWS, names.length),
+      ].join("\n")}`;
+
+/** New staff start at what they were just paid, so the figure is said out loud. */
+export const renderAdded = (added: { name: string; salaryKobo: number }[]) => {
+  if (added.length === 0) return "They are already on your staff list.";
+  if (added.length === 1) {
+    const [person] = added;
+    return `Done. ${escapeHtml(person.name)} has been added, with ${naira(person.salaryKobo)} as the salary on record. Tell me if that should be different.`;
+  }
+  return `Done. ${added.length} people have been added, each with what they were just paid as the salary on record. Tell me if any should be different.`;
+};
 
 export const addOfferButtons = (planId: unknown): InlineKeyboard => [
   [
@@ -342,14 +393,19 @@ export const addOfferButtons = (planId: unknown): InlineKeyboard => [
   ],
 ];
 
-export const renderStaffDone = (change: IStaffChange) => {
+export const renderStaffDone = ({ done, notDone }: StaffChangeOutcome) => {
   const outcome = {
     add: "has been added",
     update: "has been updated",
     remove: "is off the list",
   } as const;
-  const lines = readyItems(change).map(
+  const lines = done.map(
     (item) => `${item.set.name ?? item.name} ${outcome[item.action]}.`
   );
-  return lines.length === 1 ? `Done. ${lines[0]}` : `Done.\n${lines.join("\n")}`;
+  const problems = notDone.map(
+    ({ name, reason }) => `${name} was not changed: ${reason.replace(/\.$/, "")}.`
+  );
+  const said =
+    lines.length === 0 ? [] : lines.length === 1 ? [`Done. ${lines[0]}`] : ["Done.", ...lines];
+  return [...said, ...problems].join("\n");
 };

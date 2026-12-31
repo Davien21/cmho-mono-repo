@@ -163,12 +163,16 @@ class TelegramClient {
     }).catch(ignoreUnchanged);
   }
 
-  async removeButtons(chatId: number, messageId: number) {
+  async setButtons(chatId: number, messageId: number, buttons: InlineKeyboard = []) {
     await this.call("editMessageReplyMarkup", {
       chat_id: chatId,
       message_id: messageId,
-      reply_markup: { inline_keyboard: [] },
+      reply_markup: { inline_keyboard: buttons },
     }).catch(ignoreUnchanged);
+  }
+
+  removeButtons(chatId: number, messageId: number) {
+    return this.setButtons(chatId, messageId);
   }
 
   /** Removes a message from the chat, including one the person sent. */

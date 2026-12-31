@@ -23,7 +23,11 @@ are let in only if it is in `TELEGRAM_ALLOWED_PHONES`. Taking a number off the l
 person out again.
 
 Everyone sets a PIN of 4 to 6 digits on first use. The chat locks after ten quiet minutes and
-asks for it again; five wrong tries block that person for fifteen minutes. PINs are stored as
+asks for it again; five wrong tries block that person for fifteen minutes, then an hour, then a
+day, until the right PIN is entered. Tries are counted in the database before the PIN is
+compared, so a burst of guesses cannot share one count. The people in
+`TELEGRAM_ALLOWED_USER_IDS` are told when someone is locked out, when someone is let in by phone
+number, and when someone else starts a payment. PINs are stored as
 bcrypt hashes and the message holding one is deleted from the chat. A PIN guards against someone
 picking up an unlocked phone, not against a leaked database: four digits can be tried offline.
 To clear a forgotten PIN, set `TELEGRAM_PIN_RESET` to `<telegram id>:<any word>` and restart; each
@@ -38,8 +42,10 @@ would silence a production bot that shares the token.
 
 - The model never moves money. Its tools only read and draft. `pay-plan.service.ts` `start` is
   reached only from a button tap, by an allowed user, on a stored plan.
-- A plan stores every name, amount and bank account. Paying uses the stored plan, so nothing
-  typed after the plan was shown can change what is sent.
+- A plan stores every name, amount and bank account. The pay run is given the plan's amounts
+  (`startPayRun`'s `amountsKobo`), so the salary on record is never touched and cannot change
+  what is paid. If someone's bank details on record change after the plan was shown, Pay
+  refuses and asks for the plan again.
 - Amounts written as parts ("50 + 50 + 20") are added by the server, not by the model.
 - A plan is payable for one hour, and a newer plan in the same chat cancels the older one.
 - A double tap pays once: the plan's status change lets a single caller through, and the pay
@@ -49,9 +55,8 @@ would silence a production bot that shares the token.
 
 ## What paying changes
 
-`payroll.service.ts` pays each employee the salary on their record. So a one-off amount is
-written to the record just long enough for the pay run to open, then put back: a salary changes
-only when someone asks for that.
+Paying never changes a salary: the amount on the plan travels with the pay run. After the
+payment lands the bot asks whether to update the salary of anyone paid a different amount.
 
 Someone who is not on the staff list is paid through a record marked `isPayee`, which staff lists
 and totals leave out. When their payment lands the bot asks whether to add them to the staff

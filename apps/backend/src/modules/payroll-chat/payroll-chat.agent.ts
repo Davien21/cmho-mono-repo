@@ -10,7 +10,8 @@ import { cardSaysItAll, ChatActions, runTool, tools } from "./payroll-chat.tools
 // Measured on typed, handwritten and mixed pay lists against Claude Sonnet 5.6 and three Gemini
 // models: every field read correctly, in two to three seconds a list, at the lowest price.
 const DEFAULT_MODEL = "claude-haiku-5-5";
-const MAX_TOKENS = 8000;
+// A list of 100 people with bank details takes about 7,400.
+const MAX_TOKENS = 12000;
 const MAX_STEPS = 8;
 const HISTORY_LIMIT = 40;
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -63,7 +64,7 @@ Before anything happens
 - You cannot send money or change the staff list yourself, and you must never say that you did or will. Only their tap does it, and the system then reports the result itself. If they tell you in words to go ahead, call show_plan so the button is in front of them and ask them to tap it.
 - After one of those tools, reply with exactly "-" and nothing else, unless something needs ${name}: a warning (⚠️), someone who cannot be paid or changed because a detail is missing, or a question you need answered. Then say only that, in one short sentence, like "One thing before you pay: the name on that account isn't Zainab's. Is it the right number?" Never restate what was shown, never mention a shortfall (it is already shown), never remind them to tap, never explain what you did, never offer more help.
 - After a payment the system reports the result itself, then asks whether to add anyone new to the staff list and whether to update the salary of anyone paid a different amount from their salary on record. You will see those messages in the conversation. If ${name} answers one in words ("only Ngozi", "update the first two"), do it with propose_staff_changes.
-- A warning (⚠️) means a possible wrong account, a different account from the one on record, a doubtful reading, or the same amount already paid to that person today. Always raise it, naming the person.
+- A warning (⚠️) is something ${name} must see before paying: a possible wrong account or wrong person, a different account from the one on record, a doubtful reading, an amount the system took to mean thousands, or a payment that looks like a repeat. Always raise it, naming the person.
 
 Reading lists
 - Lists are often handwritten, or typed with handwritten additions. Read every row, corrections included: a crossed-out amount with a new one beside it means the new one.
@@ -97,10 +98,14 @@ const AMOUNT = /₦\s?[\d,]+(?:\.\d+)?/g;
 const amountsIn = (text: string) =>
   (text.match(AMOUNT) ?? []).map((amount) => amount.replace(/[\s,]/g, ""));
 
-// The plan card is the truth about money. A reply that quotes a figure no tool gave is
-// replaced, so a slip in the model's wording can never contradict the card.
-const quotesUnknownAmount = (answer: string, toolResults: string[]) => {
-  const known = new Set(toolResults.flatMap(amountsIn));
+const typedNumbersIn = (text: string) =>
+  (text.match(/\d[\d,]*(?:\.\d+)?/g) ?? []).map((number) => `₦${number.replace(/,/g, "")}`);
+
+// The plan card is the truth about money. A reply that quotes a figure that neither a tool
+// gave nor the user typed is replaced, so a slip in the model's wording can never contradict
+// the card. What the user typed is allowed so the model can ask "did you mean ₦200?".
+const quotesUnknownAmount = (answer: string, toolResults: string[], typed: string) => {
+  const known = new Set([...toolResults.flatMap(amountsIn), ...typedNumbersIn(typed)]);
   return amountsIn(answer).some((amount) => !known.has(amount));
 };
 
@@ -156,7 +161,7 @@ class PayrollChatAgent {
     ).lean();
 
     const messages: Anthropic.MessageParam[] = [
-      ...((chat?.messages ?? []) as Anthropic.MessageParam[]),
+      ...withoutUnansweredToolCalls((chat?.messages ?? []) as Anthropic.MessageParam[]),
       {
         role: "user",
         content: [
@@ -202,6 +207,17 @@ class PayrollChatAgent {
         // The plan and its button are already in the chat, so the turn ends on them.
         logger.error(`Payroll chat model failed after a plan was shown: ${error}`);
         answer = "-";
+        messages.push({ role: "assistant", content: answer });
+        break;
+      }
+
+      // Cut off at the length limit: what came back may hold half a tool call, which must
+      // not be kept or acted on.
+      if (response.stop_reason === "max_tokens") {
+        const wasActing = response.content.some((block) => block.type === "tool_use");
+        answer = wasActing
+          ? "That was too much for me to take in one go. Please send it in two parts."
+          : `${textOf(response)}\n\nThat is as much as I can show in one go. Ask me for part of it to see the rest.`.trim();
         messages.push({ role: "assistant", content: answer });
         break;
       }
@@ -257,11 +273,18 @@ class PayrollChatAgent {
       }
     }
 
-    if (planWasShown && quotesUnknownAmount(answer, toolResults)) {
+    const typed = [
+      input.text,
+      ...input.files
+        .filter((file) => file.mimeType.startsWith("text/"))
+        .map((file) => file.data.toString("utf8")),
+    ].join("\n");
+    if (planWasShown && quotesUnknownAmount(answer, toolResults, typed)) {
       logger.error(
         `Payroll chat reply quoted an amount no tool gave. Tools gave ${[...new Set(toolResults.flatMap(amountsIn))].join(" ")}. Reply was: ${answer}`
       );
-      answer = "-";
+      // Said instead of nothing: the reply that was dropped may have been a real doubt.
+      answer = "Please check the amounts above carefully before you pay.";
       if (messages.at(-1)?.role === "assistant") messages.pop();
       messages.push({ role: "assistant", content: answer });
     }
@@ -306,6 +329,27 @@ class PayrollChatAgent {
   }
 }
 
+const toolUseIds = (message: Anthropic.MessageParam) =>
+  typeof message.content === "string"
+    ? []
+    : message.content.flatMap((block) => (block.type === "tool_use" ? [block.id] : []));
+
+const toolResultIds = (message?: Anthropic.MessageParam) =>
+  !message || typeof message.content === "string"
+    ? []
+    : message.content.flatMap((block) =>
+        block.type === "tool_result" ? [block.tool_use_id] : []
+      );
+
+// The model API refuses a conversation in which a tool call was never answered, and would go
+// on refusing it for every later message.
+const withoutUnansweredToolCalls = (messages: Anthropic.MessageParam[]) =>
+  messages.filter((message, index) => {
+    if (message.role !== "assistant") return true;
+    const answered = toolResultIds(messages[index + 1]);
+    return toolUseIds(message).every((id) => answered.includes(id));
+  });
+
 const isPlainUserMessage = (message: Anthropic.MessageParam) =>
   message.role === "user" &&
   (typeof message.content === "string" ||
@@ -336,7 +380,7 @@ const forStorage = (messages: Anthropic.MessageParam[]) => {
 
   let start = Math.max(0, kept.length - HISTORY_LIMIT);
   while (start < kept.length && !isPlainUserMessage(kept[start])) start++;
-  return kept.slice(start);
+  return withoutUnansweredToolCalls(kept.slice(start));
 };
 
 const payrollChatAgent = new PayrollChatAgent();

@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import bachsClient from "../../lib/bachs";
 import { ETransferType } from "../../lib/interfaces";
 import { BadRequestError } from "../../config/errors";
+import logger from "../../config/logger";
 import { koboToNaira, nairaToKobo } from "../../utils/money";
 import banksService from "../banks/banks.service";
 import Employee from "../employees/employees.model";
@@ -54,6 +55,8 @@ export interface ListedPerson {
   email?: string;
   /** What the reader of the list was not sure about on this row. */
   doubt?: string;
+  /** Something about this row the user should see before paying. */
+  caution?: string;
   employeeId?: string;
 }
 
@@ -104,19 +107,41 @@ const todayRange = () => {
   return { $gte: new Date(Date.UTC(year, month - 1, day, -LAGOS_UTC_OFFSET_HOURS)) };
 };
 
+interface Paid {
+  kobo: number;
+  amounts: number[];
+}
+
 const paidByEmployee = async (
   when: string | { $gte: Date },
   statuses: TransactionStatus[]
 ) => {
   const createdAt = typeof when === "string" ? monthRange(when) : when;
-  const rows = await Transaction.aggregate<{ _id: unknown; kobo: number }>([
+  const rows = await Transaction.aggregate<Paid & { _id: unknown }>([
     { $match: { createdAt, status: { $in: statuses } } },
-    { $group: { _id: "$employee", kobo: { $sum: "$amountInKobo" } } },
+    {
+      $group: {
+        _id: "$employee",
+        kobo: { $sum: "$amountInKobo" },
+        amounts: { $push: "$amountInKobo" },
+      },
+    },
   ]);
-  return new Map(rows.map((row) => [String(row._id), row.kobo]));
+  return new Map<string, Paid>(
+    rows.map((row) => [String(row._id), { kobo: row.kobo, amounts: row.amounts }])
+  );
 };
 
+const SENT_OR_ON_ITS_WAY = [TransactionStatus.SUCCESS, TransactionStatus.PENDING];
+
+const isSameAccount = (a: IEmployeeBank, b: IEmployeeBank) =>
+  a.bank_code === b.bank_code && a.account_number === b.account_number;
+
 class PayPlanService {
+  // Plans this server is starting right now. A restart empties it, which is when a plan left
+  // in "starting" really has stalled.
+  private starting = new Set<string>();
+
   async totals(plan: Pick<IPayPlan, "lines">): Promise<PlanTotals> {
     const lines = payableLines(plan);
     const salariesKobo = lines.reduce((sum, line) => sum + line.amountKobo, 0);
@@ -137,7 +162,7 @@ class PayPlanService {
 
   private async resolveListedBank(
     person: ListedPerson
-  ): Promise<{ bank: IEmployeeBank } | { problem: string }> {
+  ): Promise<{ bank: IEmployeeBank; isConfirmed: boolean } | { problem: string }> {
     const accountNumber = person.accountNumber ?? "";
     if (!/^\d{10}$/.test(accountNumber)) {
       return { problem: `Account number ${accountNumber} is not 10 digits` };
@@ -170,6 +195,7 @@ class PayPlanService {
           account_name: verified.account_name,
           account_number: verified.account_number,
         },
+        isConfirmed: !verified.unconfirmed,
       };
     } catch {
       return {
@@ -195,13 +221,11 @@ class PayPlanService {
     readerSaysThousands = false
   ): Promise<IPayPlanLine[]> {
     const mode = bachsClient.mode;
-    const [employees, unfinished, paidToday] = await Promise.all([
+    const [employees, unfinished, paidToday, paidThisMonth] = await Promise.all([
       Employee.find({ isDeleted: { $ne: true } }).lean<IEmployee[]>(),
       transactionsService.getUnfinishedPayments(mode),
-      paidByEmployee(todayRange(), [
-        TransactionStatus.SUCCESS,
-        TransactionStatus.PENDING,
-      ]),
+      paidByEmployee(todayRange(), SENT_OR_ON_ITS_WAY),
+      paidByEmployee(monthOf(new Date()), SENT_OR_ON_ITS_WAY),
     ]);
     const unfinishedIds = new Set(
       unfinished.map((tx) => String((tx.employee as any)?._id ?? tx.employee))
@@ -223,9 +247,11 @@ class PayPlanService {
     const amounts = resolveWrittenAmounts(
       listed.map((person, index) => {
         const match = matches[index];
+        // An outsider's record holds what they were last paid, which says nothing about units.
+        const isStaff = match.kind === "found" && !match.employee.isPayee;
         return {
           written: person.written ?? 0,
-          salaryOnRecord: match.kind === "found" ? match.employee.salary : null,
+          salaryOnRecord: isStaff ? match.employee.salary : null,
         };
       }),
       readerSaysThousands
@@ -237,6 +263,10 @@ class PayPlanService {
           ? person.amountKobo
           : nairaToKobo(amounts[index]),
       match: matches[index],
+      wasScaledUp:
+        !readerSaysThousands &&
+        Boolean(person.written) &&
+        amounts[index] === (person.written ?? 0) * 1000,
     }));
 
     // Each row runs up to its bank check before the next row starts, so the order of the lines
@@ -259,6 +289,12 @@ class PayPlanService {
         blockedReason: null,
       };
       lines.push(line);
+      if (person.caution) line.notes.push(`⚠️ ${person.caution}`);
+      if (person.wasScaledUp) {
+        line.notes.push(
+          `⚠️ ${(person.written ?? 0).toLocaleString("en-NG")} was taken to mean ${naira(line.amountKobo)}`
+        );
+      }
 
       const block = (reason: string) => {
         line.blockedReason ??= reason;
@@ -288,6 +324,16 @@ class PayPlanService {
         line.email = employee.email || line.email;
         line.onStaffList = !employee.isPayee;
         line.salaryOnRecordKobo = nairaToKobo(employee.salary);
+        if (
+          match.kind === "found" &&
+          match.by === "account" &&
+          person.name &&
+          !isSameName(person.name, employee.name)
+        ) {
+          line.notes.push(
+            `⚠️ The list says ${person.name}, but this account is on record for ${employee.name}`
+          );
+        }
       } else {
         line.isNewPerson = true;
       }
@@ -297,14 +343,15 @@ class PayPlanService {
         return;
       }
 
-      const key = employee
-        ? String(employee._id)
-        : `${nameKey(person.name)}:${person.accountNumber ?? ""}`;
-      if (seen.has(key)) {
+      const isRepeat = (key: string) => {
+        if (seen.has(key)) return true;
+        seen.add(key);
+        return false;
+      };
+      if (employee && isRepeat(String(employee._id))) {
         block("Listed twice");
         return;
       }
-      seen.add(key);
 
       const hasListedBank = Boolean(person.accountNumber);
       const isBankOnRecord =
@@ -314,8 +361,18 @@ class PayPlanService {
         const resolved = await this.resolveListedBank(person);
         if ("problem" in resolved) {
           block(resolved.problem);
+        } else if (
+          !employee &&
+          isRepeat(`${resolved.bank.bank_code}:${resolved.bank.account_number}`)
+        ) {
+          // Two spellings of a name on the same account are one person.
+          block("Listed twice");
+          return;
         } else {
           line.bank = resolved.bank;
+          if (!resolved.isConfirmed) {
+            line.notes.push("⚠️ The bank could not confirm whose account this is");
+          }
           line.bankChanged = Boolean(employee?.bank);
           if (line.bankChanged) {
             line.notes.push(
@@ -346,9 +403,14 @@ class PayPlanService {
       if (unfinishedIds.has(id)) {
         block("Has a salary payment that is not finished yet");
       }
-      // The one repeat worth stopping for: the same list sent twice in a day.
-      if (paidToday.get(id) === line.amountKobo) {
+      // The repeats worth stopping for: the same list sent twice in a day, and a salary
+      // that has already gone out this month.
+      const isSalary =
+        line.onStaffList && line.salaryOnRecordKobo === line.amountKobo;
+      if (paidToday.get(id)?.amounts.includes(line.amountKobo)) {
         line.notes.push(`⚠️ Already paid ${naira(line.amountKobo)} today`);
+      } else if (isSalary && paidThisMonth.get(id)?.amounts.includes(line.amountKobo)) {
+        line.notes.push(`⚠️ Already paid ${naira(line.amountKobo)} this month`);
       }
     };
 
@@ -360,7 +422,8 @@ class PayPlanService {
   private async saveDraft(
     context: ChatContext,
     lines: IPayPlanLine[],
-    source: string
+    source: string,
+    expiresAt = new Date(Date.now() + PLAN_LIFETIME_MS)
   ) {
     const replaced = await PayPlan.find({
       chatId: context.chatId,
@@ -380,7 +443,7 @@ class PayPlanService {
       source,
       lines,
       payRunKey: `tg-${new Types.ObjectId()}`,
-      expiresAt: new Date(Date.now() + PLAN_LIFETIME_MS),
+      expiresAt,
     });
 
     return {
@@ -415,28 +478,48 @@ class PayPlanService {
       throw new BadRequestError(`Nobody was paid in ${source}`);
     }
 
-    const employees = await Employee.find({
+    const onRecord = await Employee.find({
       _id: { $in: [...paid.keys()] },
       isDeleted: { $ne: true },
     }).lean<IEmployee[]>();
-    const people = employees.map((employee) => ({
-      name: employee.name,
-      amountKobo: paid.get(String(employee._id)) ?? 0,
-      employeeId: String(employee._id),
-    }));
+    // Outsiders were paid for something that month, not a salary to repeat.
+    const people = onRecord
+      .filter((employee) => !employee.isPayee)
+      .map((employee) => {
+        const { kobo, amounts } = paid.get(String(employee._id)) ?? {
+          kobo: 0,
+          amounts: [],
+        };
+        return {
+          name: employee.name,
+          amountKobo: kobo,
+          employeeId: String(employee._id),
+          caution:
+            amounts.length > 1
+              ? `${amounts.length} payments in ${source}, added together`
+              : undefined,
+        };
+      });
     if (people.length === 0) {
       throw new BadRequestError(
-        `Everyone paid in ${source} has since been removed from the employee list`
+        `Nobody paid in ${source} is on the staff list now`
       );
     }
 
     const lines = await this.buildLines(people);
     const draft = await this.saveDraft(context, lines, `month ${source}`);
-    return { ...draft, leftOut: paid.size - people.length };
+    return { ...draft, leftOut: paid.size - onRecord.length };
   }
 
   async narrow(context: ChatContext, planId: string, filter: PlanFilter) {
     const plan = await this.findForChat(planId, context.chatId);
+    // Lines are only as fresh as the plan they were checked for, so a paid or expired plan
+    // cannot be cut down into a new one, and the smaller plan keeps the original deadline.
+    if (plan.status !== PayPlanStatus.DRAFT || plan.expiresAt <= new Date()) {
+      throw new BadRequestError(
+        "That one is no longer waiting to be paid. Use draft_pay_run with the people and amounts instead."
+      );
+    }
     const matchesAny = (line: IPayPlanLine, names: string[]) =>
       names.some(
         (name) => isSameName(name, line.name) || isSameName(name, line.listedName)
@@ -455,7 +538,7 @@ class PayPlanService {
       throw new BadRequestError("Nobody on the plan fits that");
     }
 
-    return this.saveDraft(context, lines, plan.source);
+    return this.saveDraft(context, lines, plan.source, plan.expiresAt);
   }
 
   async findForChat(planId: string, chatId: number): Promise<IPayPlan> {
@@ -484,6 +567,7 @@ class PayPlanService {
   }
 
   async cancel(planId: string, chatId: number) {
+    if (!Types.ObjectId.isValid(planId)) return false;
     const plan = await PayPlan.findOneAndUpdate(
       { _id: planId, chatId, status: PayPlanStatus.DRAFT },
       { $set: { status: PayPlanStatus.CANCELLED } },
@@ -492,12 +576,15 @@ class PayPlanService {
     return Boolean(plan);
   }
 
+  /**
+   * Makes sure everyone on the plan has a record the pay run can pay from. Returns what to pay
+   * each of them: the amount travels with the run, never through the salary on record.
+   */
   private async saveRecords(plan: IPayPlan) {
-    const employeeIds: string[] = [];
+    const amountsKobo: Record<string, number> = {};
 
     for (const [index, line] of plan.lines.entries()) {
       if (line.blockedReason || !line.bank) continue;
-      const salary = koboToNaira(line.amountKobo);
 
       if (!line.employee) {
         const _id = new Types.ObjectId();
@@ -507,7 +594,7 @@ class PayPlanService {
           name: line.name,
           email: line.email || placeholderEmail(_id),
           position: PAYEE_POSITION,
-          salary,
+          salary: koboToNaira(line.amountKobo),
           bank: line.bank,
           isPayee: true,
         });
@@ -516,7 +603,7 @@ class PayPlanService {
           { _id: plan._id },
           { $set: { [`lines.${index}.employee`]: _id } }
         );
-        employeeIds.push(String(_id));
+        amountsKobo[String(_id)] = line.amountKobo;
         continue;
       }
 
@@ -530,8 +617,15 @@ class PayPlanService {
         );
       }
 
+      const isBankAsShown =
+        line.bankChanged || !employee.bank || isSameAccount(employee.bank, line.bank);
+      if (!isBankAsShown) {
+        throw new BadRequestError(
+          `${line.name}'s bank details were changed after this was shown, so nothing was sent. Please send it again.`
+        );
+      }
+
       const changes: Record<string, unknown> = {};
-      if (employee.salary !== salary) changes.salary = salary;
       if (line.bankChanged || !employee.bank) changes.bank = line.bank;
       if (!employee.email) {
         changes.email = line.email || placeholderEmail(line.employee);
@@ -539,10 +633,20 @@ class PayPlanService {
       if (Object.keys(changes).length > 0) {
         await Employee.updateOne({ _id: line.employee }, { $set: changes });
       }
-      employeeIds.push(String(line.employee));
+      amountsKobo[String(line.employee)] = line.amountKobo;
     }
 
-    return employeeIds;
+    return amountsKobo;
+  }
+
+  private openPayRun(plan: IPayPlan, amountsKobo: Record<string, number>) {
+    const employeeIds = Object.keys(amountsKobo);
+    return payrollService.startPayRun({
+      employeeIds,
+      amountsKobo,
+      payRunKey: plan.payRunKey,
+      type: employeeIds.length === 1 ? ETransferType.SINGLE : ETransferType.BULK,
+    });
   }
 
   /**
@@ -550,6 +654,9 @@ class PayPlanService {
    * pays once. Amounts and people come from the stored plan, never from the chat.
    */
   async start(planId: string, chatId: number): Promise<IPayPlan> {
+    if (!Types.ObjectId.isValid(planId)) {
+      throw new BadRequestError("That plan was not found");
+    }
     const plan = await PayPlan.findOneAndUpdate(
       {
         _id: planId,
@@ -572,6 +679,7 @@ class PayPlanService {
       );
     }
 
+    this.starting.add(String(plan._id));
     try {
       if (plan.mode !== bachsClient.mode) {
         throw new BadRequestError("This plan was made in a different mode");
@@ -580,17 +688,8 @@ class PayPlanService {
         throw new BadRequestError("Nobody on this plan can be paid");
       }
 
-      const employeeIds = await this.saveRecords(plan);
-      let transfer;
-      try {
-        ({ transfer } = await payrollService.startPayRun({
-          employeeIds,
-          payRunKey: plan.payRunKey,
-          type: employeeIds.length === 1 ? ETransferType.SINGLE : ETransferType.BULK,
-        }));
-      } finally {
-        await this.restoreSalaries(plan);
-      }
+      const amountsKobo = await this.saveRecords(plan);
+      const { transfer } = await this.openPayRun(plan, amountsKobo);
 
       const started = await PayPlan.findOneAndUpdate(
         { _id: plan._id },
@@ -609,21 +708,8 @@ class PayPlanService {
         { $set: { status: PayPlanStatus.DRAFT, failureReason: reason } }
       );
       throw error;
-    }
-  }
-
-  /**
-   * A pay run pays the salary on record, so a one-off amount is written there just long enough
-   * for the run to open. Once it has, each payment carries its own amount and the record goes
-   * back to what it was, unless someone changed it in between.
-   */
-  private async restoreSalaries(plan: IPayPlan) {
-    for (const line of plan.lines) {
-      if (!line.employee || !differsFromSalary(line)) continue;
-      await Employee.updateOne(
-        { _id: line.employee, isPayee: { $ne: true }, salary: koboToNaira(line.amountKobo) },
-        { $set: { salary: koboToNaira(line.salaryOnRecordKobo!) } }
-      );
+    } finally {
+      this.starting.delete(String(plan._id));
     }
   }
 
@@ -683,7 +769,7 @@ class PayPlanService {
     return updated;
   }
 
-  /** Puts the people a plan asked about onto the staff list. Returns their names. */
+  /** Puts the people a plan asked about onto the staff list, at the amount they were paid. */
   async addNewPeopleToStaff(planId: string, chatId: number) {
     const plan = await this.findForChat(planId, chatId);
     const ids = (plan.addAsked ?? []).map(String);
@@ -692,13 +778,16 @@ class PayPlanService {
       isPayee: true,
       isDeleted: { $ne: true },
     })
-      .select("name")
+      .select("name salary")
       .lean<IEmployee[]>();
     await Employee.updateMany(
       { _id: { $in: people.map((person) => person._id) } },
       { $set: { isPayee: false, position: STAFF_POSITION } }
     );
-    return people.map((person) => person.name);
+    return people.map((person) => ({
+      name: person.name,
+      salaryKobo: nairaToKobo(person.salary),
+    }));
   }
 
   /** Plans that were starting when the server stopped: carry on, or mark as not started. */
@@ -710,26 +799,34 @@ class PayPlanService {
     const notStarted: IPayPlan[] = [];
 
     for (const plan of stalled) {
-      await this.restoreSalaries(plan);
+      if (this.starting.has(String(plan._id))) continue;
+      const stillStarting = { _id: plan._id, status: PayPlanStatus.STARTING };
+
       const transfer = await Transfer.findOne({ payRunKey: plan.payRunKey }).lean();
       if (transfer) {
-        await PayPlan.updateOne(
-          { _id: plan._id },
-          { $set: { status: PayPlanStatus.PAYING, transfer: transfer._id } }
+        // Opening the run again fills in any payment the stop left unsaved.
+        const amountsKobo = Object.fromEntries(
+          payableLines(plan)
+            .filter((line) => line.employee)
+            .map((line) => [String(line.employee), line.amountKobo])
         );
+        await this.openPayRun(plan, amountsKobo).catch((error) =>
+          logger.error(`Could not reopen the run of pay plan ${plan._id}: ${error}`)
+        );
+        await PayPlan.updateOne(stillStarting, {
+          $set: { status: PayPlanStatus.PAYING, transfer: transfer._id },
+        });
         payrollService.processPayRunInBackground(transfer._id);
-      } else {
-        await PayPlan.updateOne(
-          { _id: plan._id },
-          {
-            $set: {
-              status: PayPlanStatus.FAILED,
-              failureReason: "The server restarted before this plan started",
-            },
-          }
-        );
-        notStarted.push(plan);
+        continue;
       }
+
+      const failed = await PayPlan.updateOne(stillStarting, {
+        $set: {
+          status: PayPlanStatus.FAILED,
+          failureReason: "The server restarted before this plan started",
+        },
+      });
+      if (failed.modifiedCount > 0) notStarted.push(plan);
     }
 
     return notStarted;
@@ -743,8 +840,6 @@ class PayPlanService {
     return PayPlan.updateOne({ _id: planId }, { $set: changes });
   }
 }
-
-const nameKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
 const payPlanService = new PayPlanService();
 

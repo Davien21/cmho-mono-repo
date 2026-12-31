@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import bachsClient from "../../lib/bachs";
 import { BadRequestError } from "../../config/errors";
+import logger from "../../config/logger";
 import { nairaToKobo } from "../../utils/money";
 import Employee from "../employees/employees.model";
 import employeeService from "../employees/employees.service";
@@ -34,6 +35,23 @@ export interface StaffChangeRequest {
   bankName?: string;
   accountNumber?: string;
 }
+
+export interface StaffChangeOutcome {
+  done: IStaffChangeItem[];
+  notDone: { name: string; reason: string }[];
+}
+
+const UNFINISHED_PAYMENT =
+  "Has a salary payment that is not finished. Pay it again or return it first.";
+
+const unfinishedEmployeeIds = async () => {
+  const unfinished = bachsClient.isConfigured
+    ? await transactionsService.getUnfinishedPayments(bachsClient.mode)
+    : [];
+  return new Set(
+    unfinished.map((tx) => String((tx.employee as any)?._id ?? tx.employee))
+  );
+};
 
 const salaryProblem = (salary: number) => {
   const kobo = nairaToKobo(salary);
@@ -90,9 +108,7 @@ class StaffChangeService {
     }
 
     if (request.action === "remove") {
-      return unfinishedIds.has(String(item.employee))
-        ? block("Has a salary payment that is not finished. Pay it again or return it first.")
-        : item;
+      return unfinishedIds.has(String(item.employee)) ? block(UNFINISHED_PAYMENT) : item;
     }
 
     if (request.salary !== undefined) {
@@ -133,15 +149,10 @@ class StaffChangeService {
       throw new BadRequestError("At most 100 staff changes at a time");
     }
 
-    const [employees, unfinished] = await Promise.all([
+    const [employees, unfinishedIds] = await Promise.all([
       Employee.find({ isDeleted: { $ne: true } }).lean<IEmployee[]>(),
-      bachsClient.isConfigured
-        ? transactionsService.getUnfinishedPayments(bachsClient.mode)
-        : [],
+      unfinishedEmployeeIds(),
     ]);
-    const unfinishedIds = new Set(
-      unfinished.map((tx) => String((tx.employee as any)?._id ?? tx.employee))
-    );
 
     const items: IStaffChangeItem[] = [];
     const seen = new Set<string>();
@@ -194,8 +205,42 @@ class StaffChangeService {
     return Boolean(cancelled);
   }
 
-  /** Applies a stored set of changes once. What is changed comes from the stored card only. */
-  async apply(changeId: string, chatId: number): Promise<IStaffChange> {
+  /** Why one change cannot be made now, or null once it has been made. */
+  private async applyItem(
+    item: IStaffChangeItem,
+    unfinishedIds: Set<string>
+  ): Promise<string | null> {
+    const stillOnRecord = { _id: item.employee, isDeleted: { $ne: true } };
+    const GONE = "No longer on record";
+
+    if (item.action === "add" && !item.employee) {
+      await Employee.create({
+        name: item.set.name ?? item.name,
+        email: item.set.email ?? null,
+        position: item.set.position ?? STAFF_POSITION,
+        salary: item.set.salary,
+        bank: item.set.bank ?? null,
+      });
+      return null;
+    }
+
+    if (item.action === "remove") {
+      // The card may be an hour old: a payment can have started since it was drawn.
+      if (unfinishedIds.has(String(item.employee))) return UNFINISHED_PAYMENT;
+      await employeeService.delete(String(item.employee));
+      return null;
+    }
+
+    const changes = item.action === "add" ? { ...item.set, isPayee: false } : item.set;
+    const result = await Employee.updateOne(stillOnRecord, { $set: changes });
+    return result.matchedCount > 0 ? null : GONE;
+  }
+
+  /**
+   * Applies a stored set of changes once. What is changed comes from the stored card only.
+   * One change that cannot be made does not stop the others, and is reported.
+   */
+  async apply(changeId: string, chatId: number): Promise<StaffChangeOutcome> {
     const change = Types.ObjectId.isValid(changeId)
       ? await StaffChange.findOneAndUpdate(
           {
@@ -214,35 +259,22 @@ class StaffChangeService {
       );
     }
 
+    const outcome: StaffChangeOutcome = { done: [], notDone: [] };
+    const unfinishedIds = await unfinishedEmployeeIds();
     for (const item of readyItems(change)) {
-      if (item.action === "add" && item.employee) {
-        await Employee.updateOne(
-          { _id: item.employee },
-          { $set: { ...item.set, isPayee: false } }
-        );
-      } else if (item.action === "add") {
-        await Employee.create({
-          name: item.set.name ?? item.name,
-          email: item.set.email ?? null,
-          position: item.set.position ?? STAFF_POSITION,
-          salary: item.set.salary,
-          bank: item.set.bank ?? null,
-        });
-      } else if (item.action === "remove") {
-        await employeeService.delete(String(item.employee));
-      } else {
-        await Employee.updateOne(
-          { _id: item.employee, isDeleted: { $ne: true } },
-          { $set: item.set }
-        );
-      }
+      const reason = await this.applyItem(item, unfinishedIds).catch((error) => {
+        logger.error(`Staff change ${change._id} for ${item.name} failed: ${error}`);
+        return "Something went wrong on my side";
+      });
+      if (reason) outcome.notDone.push({ name: item.name, reason });
+      else outcome.done.push(item);
     }
 
     await StaffChange.updateOne(
       { _id: change._id },
       { $set: { status: StaffChangeStatus.APPLIED } }
     );
-    return change;
+    return outcome;
   }
 }
 

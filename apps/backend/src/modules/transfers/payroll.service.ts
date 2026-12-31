@@ -27,7 +27,14 @@ interface PayRunInput {
   employeeIds: string[];
   payRunKey: string;
   type: ETransferType;
+  /** What to pay each employee, by id. Anyone left out is paid the salary on record. */
+  amountsKobo?: Record<string, number>;
 }
+
+type AmountsKobo = PayRunInput["amountsKobo"];
+
+const amountFor = (employee: IEmployee, amountsKobo: AmountsKobo) =>
+  amountsKobo?.[String(employee._id)] ?? nairaToKobo(employee.salary);
 
 interface StartedPayRun {
   transfer: ITransfer;
@@ -113,14 +120,19 @@ class PayrollService {
     const existing = await Transfer.findOne({
       payRunKey: input.payRunKey,
     }).lean();
-    if (existing) return this.resumePayRun(existing, employeeIds);
+    if (existing) {
+      return this.resumePayRun(existing, employeeIds, input.amountsKobo);
+    }
 
     const mode = bachsClient.mode;
-    const employees = await this.loadPayableEmployees(employeeIds);
+    const employees = await this.loadPayableEmployees(
+      employeeIds,
+      input.amountsKobo
+    );
     await this.assertNoUnfinishedPayments(employees, mode);
 
     const totalKobo = employees.reduce(
-      (sum, employee) => sum + nairaToKobo(employee.salary),
+      (sum, employee) => sum + amountFor(employee, input.amountsKobo),
       0
     );
     await this.ensureFunds(totalKobo, employees.length);
@@ -144,15 +156,23 @@ class PayrollService {
         ? await Transfer.findOne({ payRunKey: input.payRunKey }).lean()
         : null;
       if (!winner) throw error;
-      return this.resumePayRun(winner, employeeIds);
+      return this.resumePayRun(winner, employeeIds, input.amountsKobo);
     }
 
-    await this.createMissingTransactions(transfer, employees);
+    await this.createMissingTransactions(
+      transfer,
+      employees,
+      input.amountsKobo
+    );
 
     return { transfer, resumed: false };
   }
 
-  private async resumePayRun(transfer: ITransfer, employeeIds: string[]) {
+  private async resumePayRun(
+    transfer: ITransfer,
+    employeeIds: string[],
+    amountsKobo: AmountsKobo
+  ) {
     if (!isSameEmployeeSet(transfer.employees, employeeIds)) {
       throw new BadRequestError(
         "This pay run key was already used for a different set of employees"
@@ -166,7 +186,7 @@ class PayrollService {
     }
 
     const employees = await Employee.find({ _id: { $in: employeeIds } }).lean();
-    await this.createMissingTransactions(transfer, employees);
+    await this.createMissingTransactions(transfer, employees, amountsKobo);
 
     return { transfer, resumed: true };
   }
@@ -175,7 +195,8 @@ class PayrollService {
   // that a crash between saving the run and saving its payments left out.
   private async createMissingTransactions(
     transfer: ITransfer,
-    employees: IEmployee[]
+    employees: IEmployee[],
+    amountsKobo: AmountsKobo
   ) {
     const existing = await Transaction.find({ transfer: transfer._id })
       .select("employee")
@@ -190,7 +211,7 @@ class PayrollService {
 
         return {
           _id,
-          amountInKobo: nairaToKobo(employee.salary),
+          amountInKobo: amountFor(employee, amountsKobo),
           transfer: transfer._id,
           employee: employee._id,
           provider: PaymentProvider.BACHS,
@@ -209,7 +230,10 @@ class PayrollService {
     if (missing.length > 0) await Transaction.insertMany(missing);
   }
 
-  private async loadPayableEmployees(employeeIds: string[]) {
+  private async loadPayableEmployees(
+    employeeIds: string[],
+    amountsKobo: AmountsKobo
+  ) {
     const employees = await Employee.find({
       _id: { $in: employeeIds },
       isDeleted: { $ne: true },
@@ -234,8 +258,12 @@ class PayrollService {
     }
 
     const outOfRange = employees.filter((employee) => {
-      const salaryKobo = nairaToKobo(employee.salary);
-      return salaryKobo < MIN_SALARY_KOBO || salaryKobo > MAX_SALARY_KOBO;
+      const amountKobo = amountFor(employee, amountsKobo);
+      return (
+        !Number.isSafeInteger(amountKobo) ||
+        amountKobo < MIN_SALARY_KOBO ||
+        amountKobo > MAX_SALARY_KOBO
+      );
     });
     if (outOfRange.length > 0) {
       throw new BadRequestError(
@@ -293,21 +321,42 @@ class PayrollService {
     };
   }
 
+  // A run's money leaves payment by payment, so what earlier runs have not sent yet is still in
+  // the balance and must not be counted twice.
+  private async promisedToEarlierRuns() {
+    const [unsent] = await Transaction.aggregate<{ kobo: number; count: number }>([
+      {
+        $match: {
+          provider: PaymentProvider.BACHS,
+          "providerMeta.mode": bachsClient.mode,
+          status: TransactionStatus.PENDING,
+          fundsLocation: FundsLocation.PLATFORM,
+        },
+      },
+      { $group: { _id: null, kobo: { $sum: "$amountInKobo" }, count: { $sum: 1 } } },
+    ]);
+    return unsent ? unsent.kobo + unsent.count * PAYOUT_FEE_KOBO : 0;
+  }
+
   // Salaries leave from the platform balance, so what it lacks is moved over from the funding
   // account first. Nothing moves unless the two together cover the whole run.
   private async ensureFunds(totalKobo: number, headCount: number) {
     const feesKobo = PAYOUT_FEE_KOBO * headCount;
     const neededKobo = totalKobo + feesKobo;
-    const { availableKobo, platformAvailableKobo } =
-      await this.getPayrollBalance();
+    const [balance, promisedKobo] = await Promise.all([
+      this.getPayrollBalance(),
+      this.promisedToEarlierRuns(),
+    ]);
+    const availableKobo = balance.availableKobo - promisedKobo;
 
     if (availableKobo < neededKobo) {
       throw new BadRequestError(
-        `Insufficient balance: this needs ${formatKoboAsNaira(neededKobo)} (${formatKoboAsNaira(totalKobo)} in salaries plus ${formatKoboAsNaira(feesKobo)} in payout fees), but only ${formatKoboAsNaira(availableKobo)} is available`
+        `Insufficient balance: this needs ${formatKoboAsNaira(neededKobo)} (${formatKoboAsNaira(totalKobo)} in salaries plus ${formatKoboAsNaira(feesKobo)} in payout fees), but only ${formatKoboAsNaira(Math.max(0, availableKobo))} is available`
       );
     }
 
-    const shortfallKobo = neededKobo - platformAvailableKobo;
+    const shortfallKobo =
+      neededKobo + promisedKobo - balance.platformAvailableKobo;
     if (shortfallKobo <= 0 || !env.BACHS_FUNDING_ACCOUNT_ID) return;
 
     // A new key each time is safe: if an earlier move did land, the balance read above
