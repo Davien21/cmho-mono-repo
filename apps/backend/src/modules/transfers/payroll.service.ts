@@ -46,6 +46,9 @@ export const MIN_SALARY_KOBO = 100_00;
 export const MAX_SALARY_KOBO = 10_000_000_00;
 
 const SETTLE_LOCK_MS = 5 * 60 * 1000;
+// Each salary is its own transfer and payout and holds its own lock, so a few can be on their
+// way at once. The Bachs client still spaces the calls to stay inside the rate limit.
+const SALARIES_AT_ONCE = 4;
 const RECONCILE_MIN_AGE_MS = 60 * 1000;
 const RECONCILE_BATCH_SIZE = 200;
 const HISTORY_LIMIT = 30;
@@ -371,7 +374,7 @@ class PayrollService {
     });
   }
 
-  /** Sends every payment of a run that has not reached Bachs yet, one at a time. */
+  /** Sends every payment of a run that has not reached Bachs yet, a few at a time. */
   async processPayRun(transferId: TransactionId): Promise<void> {
     const unsent = await Transaction.find({
       transfer: transferId,
@@ -382,9 +385,20 @@ class PayrollService {
       .select("_id")
       .lean();
 
-    for (const transaction of unsent) {
-      await this.settle(transaction._id);
-    }
+    const waiting = unsent.map((transaction) => transaction._id);
+    const sendUntilNoneWait = async () => {
+      for (let id = waiting.shift(); id; id = waiting.shift()) {
+        await this.settle(id);
+      }
+    };
+    const senders = await Promise.allSettled(
+      Array.from({ length: SALARIES_AT_ONCE }, sendUntilNoneWait)
+    );
+
+    // One sender stopping does not stop the others. Its error is still reported, and what it
+    // left unsent is carried on by the next reconcile.
+    const stopped = senders.find((sender) => sender.status === "rejected");
+    if (stopped) throw stopped.reason;
   }
 
   processPayRunInBackground(transferId: TransactionId): void {

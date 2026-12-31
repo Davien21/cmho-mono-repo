@@ -53,7 +53,7 @@ All of these need an admin session.
 payout.
 
 **POST** `/api/v1/transfers/multiple` opens a run for up to 100 employees and returns at once.
-The payments are then sent one at a time, paced to stay inside Bachs' rate limit.
+The payments are then sent four at a time, paced to stay inside Bachs' rate limit.
 
 ```json
 {

@@ -48,7 +48,7 @@ export async function initiateSingleTransfer(req: Request, res: Response) {
 }
 
 /**
- * Open a pay run for several employees. The payments are sent one by one after the
+ * Open a pay run for several employees. The payments are sent a few at a time after the
  * response, so progress is read from the transfer's transactions.
  */
 export async function initiateBulkTransfers(req: Request, res: Response) {
