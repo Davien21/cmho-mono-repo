@@ -49,7 +49,7 @@ const totalsText = (totals: PlanTotals) => {
     totals.shortKobo > 0
       ? `Balance ${naira(totals.availableKobo)} ⚠️ short by ${naira(totals.shortKobo)}`
       : `Balance ${naira(totals.availableKobo)} ✅`;
-  return `<b>Total ${naira(totals.totalKobo)}</b> (${naira(totals.chargesKobo)} bank charges)\n${balance}`;
+  return `<b>${naira(totals.salariesKobo)}</b> to pay + ${naira(totals.chargesKobo)} bank charges\n${balance}`;
 };
 
 /** A plan too long for a message goes out as a PDF with this under it. */
@@ -125,7 +125,8 @@ export const planButtons = (
   return [
     [
       {
-        text: `✅ Pay ${naira(totals.totalKobo)} to ${people(totals.payCount)}`,
+        // What the people receive: the charge is the hospital's cost, shown on the card.
+        text: `✅ Pay ${naira(totals.salariesKobo)} to ${people(totals.payCount)}`,
         callback_data: `pay:${plan._id}`,
       },
     ],

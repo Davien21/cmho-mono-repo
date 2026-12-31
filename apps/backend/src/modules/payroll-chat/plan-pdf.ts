@@ -83,9 +83,9 @@ export const renderPlanPdf = (plan: IPayPlan, totals: PlanTotals): Promise<Buffe
     doc.moveDown(0.8);
 
     const summary: [string, string][] = [
-      ["Salaries", `NGN ${amount(totals.salariesKobo)}`],
+      ["To pay", `NGN ${amount(totals.salariesKobo)}`],
       ["Bank charges", `NGN ${amount(totals.chargesKobo)}`],
-      ["Total", `NGN ${amount(totals.totalKobo)}`],
+      ["Leaves balance", `NGN ${amount(totals.totalKobo)}`],
       [
         "Balance",
         totals.shortKobo > 0
@@ -95,7 +95,7 @@ export const renderPlanPdf = (plan: IPayPlan, totals: PlanTotals): Promise<Buffe
     ];
     for (const [label, value] of summary) {
       const y = doc.y;
-      const isTotal = label === "Total";
+      const isTotal = label === "To pay";
       doc.font("Helvetica").fontSize(10).fillColor(MUTED).text(label, MARGIN, y);
       doc
         .font(isTotal ? "Helvetica-Bold" : "Helvetica")

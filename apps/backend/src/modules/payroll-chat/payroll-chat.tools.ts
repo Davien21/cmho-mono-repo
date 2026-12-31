@@ -221,7 +221,9 @@ const summarisePlan = (plan: IPayPlan, totals: PlanTotals) => {
     plan_id: String(plan._id),
     shown_to_user: true,
     will_pay: payable.length,
-    total_with_charges: naira(totals.totalKobo),
+    people_receive: naira(totals.salariesKobo),
+    bank_charges: naira(totals.chargesKobo),
+    leaves_the_balance: naira(totals.totalKobo),
     balance: naira(totals.availableKobo),
     short_by: totals.shortKobo > 0 ? naira(totals.shortKobo) : null,
     cannot_pay: plan.lines
