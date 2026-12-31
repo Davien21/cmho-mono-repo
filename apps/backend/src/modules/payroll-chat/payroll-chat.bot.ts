@@ -27,6 +27,9 @@ const GATHER_MS = 1200;
 const TYPING_REFRESH_MS = 4000;
 const SLOW_NOTICE_MS = 10 * 60 * 1000;
 const QUIET_AFTER_RETURN_MS = 2 * 60 * 1000;
+// While someone is watching a plan being paid, results are asked for this often instead of
+// waiting for the five-minute check or for the provider's own notice.
+const RESULT_CHECK_MS = 8000;
 
 const WELCOME = `Hello. I help you pay salaries.
 
@@ -56,6 +59,7 @@ class PayrollChatBot {
     { messages: TelegramMessage[]; timer: NodeJS.Timeout }
   >();
   private lastReturnAt = 0;
+  private lastResultCheckAt = 0;
   private isWatching = false;
 
   get hasAllowedUsers() {
@@ -65,9 +69,11 @@ class PayrollChatBot {
   handleUpdate(update: TelegramUpdate) {
     const button = update.callback_query;
     if (button?.message) {
+      // Not queued behind a reply that is still being written: a tap is answered at once, and
+      // each action lets only one caller through on its own.
       const chatId = button.message.chat.id;
-      this.enqueue(chatId, () =>
-        this.onButton(chatId, button.from.id, button.id, button.data ?? "", button.message!)
+      this.onButton(chatId, button.from.id, button.id, button.data ?? "", button.message).catch(
+        (error) => logger.error(`Payroll chat ${chatId}: ${error}`)
       );
       return;
     }
@@ -252,6 +258,8 @@ class PayrollChatBot {
   private async pay(chatId: number, planId: string, cardMessageId: number) {
     const removeButtons = () =>
       telegramClient.removeButtons(chatId, cardMessageId).catch(() => undefined);
+    // Sent before any checking, so the tap is seen to have landed.
+    const status = await telegramClient.sendMessage(chatId, "⏳ Starting…");
 
     let plan: IPayPlan;
     try {
@@ -259,15 +267,19 @@ class PayrollChatBot {
     } catch (error) {
       const waiting = await payPlanService.latestDraft(chatId);
       if (String(waiting?._id) !== planId) await removeButtons();
-      throw error;
+      if (!(error as { isOperational?: boolean }).isOperational) {
+        logger.error(`Payroll chat could not start plan ${planId}: ${error}`);
+      }
+      await telegramClient.editMessage(chatId, status.message_id, messageOf(error));
+      return;
     }
     await removeButtons();
 
     const count = plan.lines.filter((line) => !line.blockedReason).length;
     const text = `⏳ Paying ${people(count)}…`;
-    const sent = await telegramClient.sendMessage(chatId, text);
+    await telegramClient.editMessage(chatId, status.message_id, text);
     await payPlanService.update(plan._id, {
-      progressMessageId: sent.message_id,
+      progressMessageId: status.message_id,
       lastProgress: text,
     });
   }
@@ -347,7 +359,15 @@ class PayrollChatBot {
         );
       }
 
-      for (const plan of await payPlanService.payingPlans()) {
+      const paying = await payPlanService.payingPlans();
+      if (paying.length > 0 && Date.now() - this.lastResultCheckAt > RESULT_CHECK_MS) {
+        this.lastResultCheckAt = Date.now();
+        await payrollService
+          .reconcile({ minAgeMs: RESULT_CHECK_MS })
+          .catch((error) => logger.error(`Payroll chat result check: ${error}`));
+      }
+
+      for (const plan of paying) {
         await this.reportOn(plan).catch((error) =>
           logger.error(`Could not report on pay plan ${plan._id}: ${error}`)
         );

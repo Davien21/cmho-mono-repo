@@ -165,9 +165,11 @@ export const renderResult = (progress: PlanProgress) => {
   const rows: string[] = [];
 
   if (progress.paid.length === progress.total) {
-    rows.push(
-      `✅ <b>All ${people(progress.total)} paid</b> · ${naira(paidKobo)}`
-    );
+    const who =
+      progress.total === 1
+        ? `${escapeHtml(progress.paid[0].employee.name)} paid`
+        : `All ${people(progress.total)} paid`;
+    rows.push(`✅ <b>${who}</b> · ${naira(paidKobo)}`);
   } else {
     rows.push(
       `<b>Paid ${progress.paid.length} of ${progress.total}</b> · ${naira(paidKobo)}`
