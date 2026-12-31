@@ -24,6 +24,11 @@ export interface IPayPlanLine {
   /** The name on the employee record, or the name a new record will get. */
   name: string;
   employee: ObjectId | null;
+  /**
+   * The id a new person's record will get. Fixed when the plan is made, so the provider can
+   * be told about them before anyone taps Pay and paying finds that same set-up.
+   */
+  reservedEmployee?: ObjectId | null;
   amountKobo: number;
   bank: IEmployeeBank | null;
   email: string | null;
@@ -89,6 +94,7 @@ const lineSchema = new Schema<IPayPlanLine>(
     listedName: { type: String, required: true },
     name: { type: String, required: true },
     employee: { type: Schema.Types.ObjectId, ref: "Employee", default: null },
+    reservedEmployee: { type: Schema.Types.ObjectId, default: null },
     amountKobo: { type: Number, required: true },
     bank: { type: bankSchema, default: null },
     email: { type: String, default: null },

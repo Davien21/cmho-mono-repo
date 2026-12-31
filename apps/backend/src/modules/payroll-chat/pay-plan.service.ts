@@ -5,6 +5,7 @@ import { BadRequestError } from "../../config/errors";
 import logger from "../../config/logger";
 import { koboToNaira, nairaToKobo } from "../../utils/money";
 import banksService from "../banks/banks.service";
+import employeePayoutAccountService from "../employees/employee-payout-account.service";
 import Employee from "../employees/employees.model";
 import { IEmployee, IEmployeeBank } from "../employees/employees.types";
 import { Transaction } from "../transactions/transactions.model";
@@ -84,6 +85,13 @@ const oneOn = (from: Date, repeat: Repeat, repeatDay: number | null) => {
 const NOT_FOUND = "I can't find that one any more, so nothing was sent.";
 const STALE_START_MS = 2 * 60 * 1000;
 const PAYEE_POSITION = "Payee";
+const SET_UP_AT_ONCE = 4;
+const SET_UP_WAIT_MS = 15_000;
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const reservationKey = (line: IPayPlanLine) =>
+  `${line.bank?.bank_code}:${line.bank?.account_number}:${nameTokens(line.name).join(" ")}`;
 const STAFF_POSITION = "Staff";
 
 export interface ChatContext {
@@ -225,6 +233,7 @@ class PayPlanService {
   // Plans this server is starting right now. A restart empties it, which is when a plan left
   // in "starting" really has stalled.
   private starting = new Set<string>();
+  private settingUp = new Map<string, Promise<void>>();
 
   /** What has gone out or is on its way on the Lagos day of `moment`, charges included. */
   async sentOn(moment: Date) {
@@ -683,12 +692,25 @@ class PayPlanService {
       chatId: context.chatId,
       status: PayPlanStatus.DRAFT,
     })
-      .select("cardMessageId")
+      .select("cardMessageId lines")
       .lean();
     await PayPlan.updateMany(
       { chatId: context.chatId, status: PayPlanStatus.DRAFT },
       { $set: { status: PayPlanStatus.CANCELLED } }
     );
+
+    // A new person keeps the id from the plan this one replaces, so asking again with a line
+    // added or removed does not open a second provider account for them.
+    const reserved = new Map(
+      replaced
+        .flatMap((old) => old.lines ?? [])
+        .filter((line) => line.reservedEmployee)
+        .map((line) => [reservationKey(line), line.reservedEmployee])
+    );
+    for (const line of lines) {
+      if (line.employee || !line.bank) continue;
+      line.reservedEmployee ??= reserved.get(reservationKey(line)) ?? new Types.ObjectId();
+    }
 
     const plan = await PayPlan.create({
       chatId: context.chatId,
@@ -873,6 +895,58 @@ class PayPlanService {
   }
 
   /**
+   * Opens the provider account and registers the bank for everyone on the plan who has
+   * neither, while the plan is still being read. A first payment then does not wait for it
+   * after the tap. No money moves, and paying does the same set-up itself where this has not
+   * finished or has failed.
+   */
+  setUpInBackground(plan: IPayPlan) {
+    const id = String(plan._id);
+    if (plan.mode !== bachsClient.mode || this.settingUp.has(id)) return;
+
+    const waiting = payableLines(plan).filter((line) => line.bank);
+    const setUpUntilNoneWait = async () => {
+      for (let line = waiting.shift(); line; line = waiting.shift()) {
+        await this.setUp(line).catch((error) =>
+          logger.error(`Could not set ${line?.name} up ahead of pay plan ${id}: ${error}`)
+        );
+      }
+    };
+    const work = Promise.all(Array.from({ length: SET_UP_AT_ONCE }, setUpUntilNoneWait))
+      .then(() => undefined)
+      .finally(() => this.settingUp.delete(id));
+    this.settingUp.set(id, work);
+  }
+
+  // Name, email and id are exactly what the record has or will get when the plan is paid:
+  // the provider recognises a repeat of the same request and hands back the same account.
+  private async setUp(line: IPayPlanLine) {
+    if (!line.bank) return;
+
+    if (!line.employee) {
+      if (!line.reservedEmployee) return;
+      await employeePayoutAccountService.provision({
+        _id: line.reservedEmployee,
+        name: line.name,
+        email: line.email || placeholderEmail(line.reservedEmployee),
+        bank: line.bank,
+      } as IEmployee);
+      return;
+    }
+
+    const employee = await Employee.findOne({
+      _id: line.employee,
+      isDeleted: { $ne: true },
+    }).lean<IEmployee>();
+    if (!employee) return;
+    await employeePayoutAccountService.provision({
+      ...employee,
+      email: employee.email || line.email || placeholderEmail(line.employee),
+      bank: line.bankChanged || !employee.bank ? line.bank : employee.bank,
+    });
+  }
+
+  /**
    * Makes sure everyone on the plan has a record the pay run can pay from. Returns what to pay
    * each of them: the amount travels with the run, never through the salary on record.
    */
@@ -883,17 +957,26 @@ class PayPlanService {
       if (line.blockedReason || !line.bank) continue;
 
       if (!line.employee) {
-        const _id = new Types.ObjectId();
+        // The id was fixed with the plan, so a record a crashed tap left behind is found and
+        // used. One that was removed since stays removed, and the person gets a new record.
+        const kept = line.reservedEmployee
+          ? await Employee.findById(line.reservedEmployee).select("isDeleted").lean()
+          : null;
+        const isUsable = Boolean(kept) && !kept?.isDeleted;
+        const _id =
+          line.reservedEmployee && !kept?.isDeleted ? line.reservedEmployee : new Types.ObjectId();
         // Paid as an outsider: the pay run needs a record, the staff list does not get one.
-        await Employee.create({
-          _id,
-          name: line.name,
-          email: line.email || placeholderEmail(_id),
-          position: PAYEE_POSITION,
-          salary: koboToNaira(line.amountKobo),
-          bank: line.bank,
-          isPayee: true,
-        });
+        if (!isUsable) {
+          await Employee.create({
+            _id,
+            name: line.name,
+            email: line.email || placeholderEmail(_id),
+            position: PAYEE_POSITION,
+            salary: koboToNaira(line.amountKobo),
+            bank: line.bank,
+            isPayee: true,
+          });
+        }
         // Saved straight away so a second tap after a crash cannot add the person twice.
         await PayPlan.updateOne(
           { _id: plan._id },
@@ -1320,6 +1403,10 @@ class PayPlanService {
         `That would go over today's ${naira(DAILY_LIMIT_KOBO)} limit: ${naira(sentKobo)} has gone out today, so I haven't sent it.`
       );
     }
+
+    // Set-up still running from when this was shown gets a moment to finish, so the pay run
+    // does not ask the provider for the same account while the first request is in the air.
+    await Promise.race([this.settingUp.get(String(plan._id)), wait(SET_UP_WAIT_MS)]);
 
     const amountsKobo = await this.saveRecords(plan);
     const { transfer } = await this.openPayRun(plan, amountsKobo);

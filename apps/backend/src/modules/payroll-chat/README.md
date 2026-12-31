@@ -131,6 +131,10 @@ conversation as a `[System note]`, so the model reads it as the system's words a
   not and the result holds no warning, the turn ends on the card without another model call.
 - A voice note's words reach the model with the staff names beside them, so a misheard name
   is matched without a lookup.
+- People with no provider account yet are set up while the plan is being read
+  (`setUpInBackground`), so a first payment does not wait for it after the tap. No money moves.
+  A new person's record id is fixed when the plan is made (`reservedEmployee`), so paying, or
+  asking for the plan again, finds the same provider account.
 - While a payment is under way its result is looked for every second.
 
 Each reply logs where its time went (`Payroll chat reply`, `Payroll chat turn`), and each

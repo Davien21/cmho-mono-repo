@@ -821,6 +821,7 @@ class PayrollChatBot {
         if (payCount === 0) {
           return { ...totals, said: await this.sayHeldPayment(chatId, plan) };
         }
+        if (isDraft) payPlanService.setUpInBackground(plan);
         const sayCautions = async () => {
           const said = isDraft ? renderCautions(plan) : null;
           if (said) await telegramClient.sendMessage(chatId, said, { html: true });
