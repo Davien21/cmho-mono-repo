@@ -232,6 +232,11 @@ class TelegramClient {
     });
   }
 
+  /** The menu of commands Telegram shows next to the message box. */
+  setCommands(commands: { command: string; description: string }[]) {
+    return this.call("setMyCommands", { commands });
+  }
+
   deleteWebhook() {
     return this.call("deleteWebhook");
   }

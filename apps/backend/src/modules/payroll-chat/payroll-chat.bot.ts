@@ -280,6 +280,16 @@ class PayrollChatBot {
       return;
     }
 
+    // Answered without the model, so it is instant.
+    if (/^\/balance\b/.test(typed)) {
+      const { availableKobo, pendingKobo } = await payrollService.getPayrollBalance();
+      await telegramClient.sendMessage(
+        chatId,
+        `Balance ${naira(availableKobo)}${pendingKobo > 0 ? ` (${naira(pendingKobo)} more still arriving)` : ""}`
+      );
+      return;
+    }
+
     const typing = setInterval(
       () => void telegramClient.showTyping(chatId),
       TYPING_REFRESH_MS

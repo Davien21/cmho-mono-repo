@@ -63,6 +63,13 @@ export function startPayrollChat() {
     logger.info("Payroll chat is on (asking Telegram for messages)");
   }
 
+  telegramClient
+    .setCommands([
+      { command: "balance", description: "Show the balance" },
+      { command: "new", description: "Start a fresh conversation" },
+    ])
+    .catch((error) => logger.error(`Payroll chat commands: ${error.message}`));
+
   pinService
     .applyResets(env.TELEGRAM_PIN_RESET)
     .then((cleared) => {
