@@ -27,6 +27,8 @@ export interface TelegramMessage {
   caption?: string;
   photo?: TelegramFileRef[];
   document?: TelegramFileRef;
+  voice?: TelegramFileRef;
+  audio?: TelegramFileRef;
 }
 
 export interface TelegramUpdate {
@@ -84,6 +86,52 @@ class TelegramClient {
         : {}),
       link_preview_options: { is_disabled: true },
     });
+  }
+
+  /** Uploads a file into the chat. The caption and buttons sit under it like a message. */
+  sendDocument(
+    chatId: number,
+    file: { name: string; data: Buffer; mimeType: string },
+    caption: string,
+    options: SendOptions = {}
+  ) {
+    const boundary = `----cmho${Date.now().toString(16)}`;
+    const field = (name: string, value: string) =>
+      `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
+    const head =
+      field("chat_id", String(chatId)) +
+      field("caption", caption) +
+      (options.html ? field("parse_mode", "HTML") : "") +
+      (options.buttons
+        ? field("reply_markup", JSON.stringify({ inline_keyboard: options.buttons }))
+        : "") +
+      `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${file.name}"\r\nContent-Type: ${file.mimeType}\r\n\r\n`;
+    const body = Buffer.concat([
+      Buffer.from(head, "utf8"),
+      file.data,
+      Buffer.from(`\r\n--${boundary}--\r\n`, "utf8"),
+    ]);
+
+    return this.upload<TelegramMessage>("sendDocument", body, boundary);
+  }
+
+  private async upload<T>(method: string, body: Buffer, boundary: string): Promise<T> {
+    try {
+      const response = await axios.post<{ result: T }>(
+        `${API_URL}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`,
+        body,
+        {
+          timeout: 60_000,
+          headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+          maxBodyLength: MAX_FILE_BYTES,
+        }
+      );
+      return response.data.result;
+    } catch (error) {
+      const response = (error as AxiosError<{ description?: string }>).response;
+      const detail = response?.data?.description ?? (error as Error).message;
+      throw new Error(`Telegram ${method} failed: ${detail}`);
+    }
   }
 
   async editMessage(

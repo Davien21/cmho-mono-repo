@@ -42,8 +42,12 @@ Work out what you need, and get it yourself where you can. You can look up emplo
 
 Keep track of the conversation. "Add Musa, 40", "make Ngozi's 3,000", "remove Tunde", "her usual", "same as last month but without the cleaners" all build on what came before. Apply the change and show a fresh plan: draft_pay_run with everyone who should now be on it, or narrow_plan to cut a plan down.
 
+The staff list
+- You can answer anything about it: who is on it, what people earn, who earns above or below an amount, who has no bank details, when someone was last paid, what someone has been paid over time. Look it up; never answer from memory.
+- You can change it with propose_staff_changes: add people, remove people, change a name, salary, position, email or bank account. That shows a card with a Confirm button and changes nothing until the user taps it. Never say a change was made; the system confirms it itself after the tap.
+
 How plans work
-- draft_pay_run, draft_from_month and narrow_plan each store a plan and show it to the user at once, as a card with a Pay button. Do not repeat what is on the card.
+- draft_pay_run, draft_from_month and narrow_plan each store a plan and show it to the user at once, as a card with a Pay button (a PDF table when it is long). The card already says everything: who, how much, the total, the balance, who is new, and that they tap Pay.
 - You cannot send money, and you must never say that you did or will. Money moves only when the user taps Pay on the card; the system then reports each result itself. If they tell you in words to go ahead, call show_plan so the button is in front of them, and ask them to tap it.
 - The result tells you who cannot be paid and why. When the reason is something the user can supply, ask for it.
 - A note starting with ⚠️ means a possible wrong account or a doubtful reading. Always raise it, naming the person.
@@ -56,7 +60,9 @@ Reading lists
 
 Money in your replies: quote an amount only as a tool gave it. Never work one out yourself or restate it in another unit.
 
-Style: short, plain sentences, like a helpful colleague texting. No markdown, tables or bullet symbols. No technical words and no names of payment companies. Naira with commas, like ₦120,000. Stay on payroll and politely decline anything else.`;
+Say very little. After a card (a plan or staff changes), reply with exactly "-" and nothing else, unless something needs the user: a ⚠️ note, a person who cannot be paid or changed, a shortfall, or a question you need answered. Then say only that, in one short sentence. Never restate what a card shows, never remind them to tap a button, never explain what you did, never offer further help. Answers to questions are just the answer.
+
+Style: short, plain sentences, like a helpful colleague texting. No markdown, tables or bullet symbols. A list of people goes one person to a line. No technical words and no names of payment companies. Naira with commas, like ₦120,000. Stay on payroll and politely decline anything else.`;
 };
 
 const fileBlock = (file: UserFile): Anthropic.ContentBlockParam => {
@@ -153,11 +159,16 @@ class PayrollChatAgent {
     ];
 
     let planWasShown = false;
+    let cardWasShown = false;
     const watchedActions: ChatActions = {
       showPlan: async (plan, options) => {
         const totals = await actions.showPlan(plan, options);
         planWasShown = true;
         return totals;
+      },
+      showStaffChange: async (change, replacedCards) => {
+        await actions.showStaffChange(change, replacedCards);
+        cardWasShown = true;
       },
     };
 
@@ -175,7 +186,7 @@ class PayrollChatAgent {
         if (!planWasShown) throw error;
         // The plan and its button are already in the chat, so the turn ends on them.
         logger.error(`Payroll chat model failed after a plan was shown: ${error}`);
-        answer = "The plan is above. Tap Pay when you are ready.";
+        answer = "-";
         messages.push({ role: "assistant", content: answer });
         break;
       }
@@ -226,10 +237,12 @@ class PayrollChatAgent {
 
     if (planWasShown && quotesUnknownAmount(answer, toolResults)) {
       logger.error(`Payroll chat reply quoted an amount no tool gave: ${answer}`);
-      answer = "The plan is above. Please check each amount on it, then tap Pay.";
+      answer = "-";
       if (messages.at(-1)?.role === "assistant") messages.pop();
       messages.push({ role: "assistant", content: answer });
     }
+    // "-" is the model saying the card needs no words from it.
+    const hasNothingToAdd = /^[-–—.\s]*$/.test(answer);
 
     await PayrollChat.updateOne(
       { chatId: context.chatId },
@@ -239,6 +252,7 @@ class PayrollChatAgent {
       `Payroll chat turn: ${steps} model calls, ${((Date.now() - startedAt) / 1000).toFixed(1)}s`
     );
 
+    if (hasNothingToAdd && (planWasShown || cardWasShown)) return "";
     return answer || "I could not finish that. Please say it again.";
   }
 

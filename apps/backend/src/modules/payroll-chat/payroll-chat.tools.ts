@@ -14,7 +14,7 @@ import {
   TransactionStatus,
 } from "../transactions/transactions.types";
 import payrollService from "../transfers/payroll.service";
-import { nameTokens } from "./matching";
+import { matchEmployee, nameTokens } from "./matching";
 import { IPayPlan, payableLines } from "./pay-plan.model";
 import payPlanService, {
   ChatContext,
@@ -23,6 +23,8 @@ import payPlanService, {
   PlanTotals,
 } from "./pay-plan.service";
 import { naira } from "./format";
+import { IStaffChange, readyItems } from "./staff-change.model";
+import staffChangeService, { StaffChangeRequest } from "./staff-change.service";
 
 export interface ChatActions {
   /** Puts the plan and its Pay button in front of the user. */
@@ -30,6 +32,8 @@ export interface ChatActions {
     plan: IPayPlan,
     options?: { replacedCards?: number[]; showFullBank?: boolean }
   ): Promise<PlanTotals>;
+  /** Puts a set of staff-list changes and its Confirm button in front of the user. */
+  showStaffChange(change: IStaffChange, replacedCards: number[]): Promise<void>;
 }
 
 type Args = Record<string, any>;
@@ -49,19 +53,55 @@ export const tools: Anthropic.Tool[] = [
   {
     name: "list_employees",
     description:
-      "Employees on record with salary, bank and when they were last paid. Give `search` to look for a name.",
+      "The staff list with position, salary, bank and when each person was last paid, plus the count and the total of their salaries. Filter by part of a name, by salary range, or to those with no bank details. Use it for any question about who is on staff or what they earn.",
     input_schema: {
       type: "object",
-      properties: { search: { type: "string" } },
+      properties: {
+        search: { type: "string", description: "Part of a name or a position." },
+        min_salary: { type: "number", description: "In naira, inclusive." },
+        max_salary: { type: "number", description: "In naira, inclusive." },
+        without_bank_details: { type: "boolean" },
+      },
     },
   },
   {
     name: "get_payments",
-    description: "Every salary payment made in one month, with its result.",
+    description:
+      "Salary payments with their results: everything in one month, everything ever paid to one person, or one person in one month.",
     input_schema: {
       type: "object",
-      properties: { month: MONTH },
-      required: ["month"],
+      properties: { month: MONTH, employee_name: { type: "string" } },
+    },
+  },
+  {
+    name: "propose_staff_changes",
+    description:
+      "Prepares changes to the staff list and shows them to the user with a Confirm button: adding people, removing people, or changing a name, salary, position, email or bank account. Changes nothing until they tap Confirm.",
+    input_schema: {
+      type: "object",
+      properties: {
+        changes: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              action: { type: "string", enum: ["add", "update", "remove"] },
+              name: {
+                type: "string",
+                description: "Who it is about: the current name, or the name of the person to add.",
+              },
+              new_name: { type: "string" },
+              salary: { type: "number", description: "Monthly salary in naira, in full." },
+              position: { type: "string" },
+              email: { type: "string" },
+              bank_name: { type: "string" },
+              account_number: { type: "string", description: "The 10 digits." },
+            },
+            required: ["action", "name"],
+          },
+        },
+      },
+      required: ["changes"],
     },
   },
   {
@@ -233,19 +273,28 @@ const getOverview = async () => {
   };
 };
 
-const listEmployees = async ({ search }: Args) => {
+const listEmployees = async (args: Args) => {
   const employees = await Employee.find({ isDeleted: { $ne: true } })
     .sort({ name: 1 })
     .lean<IEmployee[]>();
-  const wanted = search ? nameTokens(String(search)) : [];
+  const wanted = args.search ? nameTokens(String(args.search)) : [];
   const matches = employees.filter((employee) => {
-    const tokens = nameTokens(employee.name);
-    return wanted.every((word) => tokens.some((token) => token.startsWith(word)));
+    const tokens = nameTokens(`${employee.name} ${employee.position}`);
+    if (!wanted.every((word) => tokens.some((token) => token.startsWith(word)))) {
+      return false;
+    }
+    if (args.min_salary !== undefined && employee.salary < Number(args.min_salary)) return false;
+    if (args.max_salary !== undefined && employee.salary > Number(args.max_salary)) return false;
+    if (args.without_bank_details && employee.bank) return false;
+    return true;
   });
 
   return {
     count: matches.length,
-    employees: matches.slice(0, 100).map((employee) => ({
+    total_of_their_salaries: naira(
+      toKobo(matches.reduce((sum, employee) => sum + employee.salary, 0))
+    ),
+    employees: matches.slice(0, 200).map((employee) => ({
       name: employee.name,
       position: employee.position,
       salary: naira(toKobo(employee.salary)),
@@ -259,24 +308,77 @@ const listEmployees = async ({ search }: Args) => {
   };
 };
 
-const getPayments = async ({ month }: Args) => {
-  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(month))) {
-    throw new BadRequestError("Month must look like 2026-11");
+const getPayments = async ({ month, employee_name }: Args) => {
+  const filter: Record<string, unknown> = {};
+  if (month) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(month))) {
+      throw new BadRequestError("Month must look like 2026-11");
+    }
+    filter.createdAt = monthRange(month);
   }
-  const transactions = await Transaction.find({ createdAt: monthRange(month) })
-    .sort({ _id: 1 })
+  if (employee_name) {
+    const everyone = await Employee.find().lean<IEmployee[]>();
+    const match = matchEmployee(String(employee_name), undefined, everyone);
+    if (match.kind === "none") throw new BadRequestError("Nobody by that name was found");
+    if (match.kind === "unclear") {
+      const names = match.candidates.map((e) => e.name).join(", ");
+      throw new BadRequestError(`More than one person matches: ${names}`);
+    }
+    filter.employee = match.employee._id;
+  }
+  if (!month && !employee_name) {
+    throw new BadRequestError("Give a month, a name, or both");
+  }
+
+  const transactions = await Transaction.find(filter)
+    .sort({ _id: -1 })
+    .limit(300)
     .populate("employee")
-    .lean<ITransaction[]>();
+    .lean<(ITransaction & { createdAt: Date })[]>();
   const paid = transactions.filter((tx) => tx.status === TransactionStatus.SUCCESS);
 
   return {
-    month,
     total_paid: naira(paid.reduce((sum, tx) => sum + tx.amountInKobo, 0)),
+    payments_that_succeeded: paid.length,
     payments: transactions.map((tx) => ({
       name: employeeName(tx),
       amount: naira(tx.amountInKobo),
+      date: tx.createdAt.toISOString().slice(0, 10),
       result: describeState(tx),
     })),
+  };
+};
+
+const proposeStaffChanges = async (
+  args: Args,
+  context: ChatContext,
+  actions: ChatActions
+) => {
+  const requests: StaffChangeRequest[] = (args.changes ?? []).map((change: Args) => ({
+    action: change.action,
+    name: String(change.name ?? ""),
+    newName: change.new_name ? String(change.new_name) : undefined,
+    salary: change.salary === undefined ? undefined : Number(change.salary),
+    position: change.position ? String(change.position) : undefined,
+    email: change.email ? String(change.email) : undefined,
+    bankName: change.bank_name ? String(change.bank_name) : undefined,
+    accountNumber: change.account_number
+      ? String(change.account_number).replace(/\D/g, "")
+      : undefined,
+  }));
+
+  const { change, replacedCards } = await staffChangeService.draft(context, requests);
+  await actions.showStaffChange(change, replacedCards);
+
+  return {
+    shown_to_user: true,
+    waiting_for_confirm: readyItems(change).map((item) => `${item.action} ${item.name}`),
+    cannot_do: change.items
+      .filter((item) => item.blockedReason)
+      .map((item) => ({ name: item.name, reason: item.blockedReason })),
+    notes: change.items
+      .filter((item) => item.notes.length > 0)
+      .map((item) => ({ name: item.name, notes: item.notes })),
   };
 };
 
@@ -375,6 +477,8 @@ export const runTool = async (
       return listEmployees(args);
     case "get_payments":
       return getPayments(args);
+    case "propose_staff_changes":
+      return proposeStaffChanges(args, context, actions);
     case "check_account": {
       const bank = await payPlanService.confirmAccount(
         String(args.bank_name ?? ""),

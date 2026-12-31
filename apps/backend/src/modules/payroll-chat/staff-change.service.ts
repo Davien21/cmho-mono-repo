@@ -1,0 +1,238 @@
+import mongoose from "mongoose";
+import bachsClient from "../../lib/bachs";
+import { BadRequestError } from "../../config/errors";
+import { nairaToKobo } from "../../utils/money";
+import Employee from "../employees/employees.model";
+import employeeService from "../employees/employees.service";
+import { IEmployee } from "../employees/employees.types";
+import transactionsService from "../transactions/transactions.service";
+import { MAX_SALARY_KOBO, MIN_SALARY_KOBO } from "../transfers/payroll.service";
+import { naira } from "./format";
+import { matchEmployee, namesOverlap } from "./matching";
+import payPlanService, { ChatContext } from "./pay-plan.service";
+import {
+  IStaffChange,
+  IStaffChangeItem,
+  readyItems,
+  StaffAction,
+  StaffChange,
+  StaffChangeStatus,
+} from "./staff-change.model";
+
+const { Types } = mongoose;
+
+const CHANGE_LIFETIME_MS = 60 * 60 * 1000;
+const DEFAULT_POSITION = "Staff";
+
+export interface StaffChangeRequest {
+  action: StaffAction;
+  name: string;
+  newName?: string;
+  salary?: number;
+  position?: string;
+  email?: string;
+  bankName?: string;
+  accountNumber?: string;
+}
+
+const salaryProblem = (salary: number) => {
+  const kobo = nairaToKobo(salary);
+  return Number.isSafeInteger(kobo) && kobo >= MIN_SALARY_KOBO && kobo <= MAX_SALARY_KOBO
+    ? null
+    : `Salary must be between ${naira(MIN_SALARY_KOBO)} and ${naira(MAX_SALARY_KOBO)}`;
+};
+
+class StaffChangeService {
+  private async buildItem(
+    request: StaffChangeRequest,
+    employees: IEmployee[],
+    unfinishedIds: Set<string>
+  ): Promise<IStaffChangeItem> {
+    const item: IStaffChangeItem = {
+      action: request.action,
+      employee: null,
+      name: request.name.trim(),
+      set: {},
+      salaryBefore: null,
+      notes: [],
+      blockedReason: null,
+    };
+    const block = (reason: string) => {
+      item.blockedReason ??= reason;
+      return item;
+    };
+
+    if (!item.name) return block("No name given");
+    const match = matchEmployee(item.name, undefined, employees);
+    if (match.kind === "unclear") {
+      const names = match.candidates.map((e) => e.name).join(", ");
+      return block(`More than one person matches: ${names}. Say which one.`);
+    }
+
+    if (request.action === "add") {
+      if (match.kind === "found") {
+        return block(`Already on the staff list as ${match.employee.name}`);
+      }
+      if (request.salary === undefined) return block("No salary given");
+    } else {
+      if (match.kind !== "found") return block("Not on the staff list");
+      item.employee = match.employee._id;
+      item.name = match.employee.name;
+      item.salaryBefore = match.employee.salary;
+    }
+
+    if (request.action === "remove") {
+      return unfinishedIds.has(String(item.employee))
+        ? block("Has a salary payment that is not finished. Pay it again or return it first.")
+        : item;
+    }
+
+    if (request.salary !== undefined) {
+      const problem = salaryProblem(request.salary);
+      if (problem) return block(problem);
+      item.set.salary = request.salary;
+    }
+    if (request.newName?.trim()) item.set.name = request.newName.trim();
+    if (request.position?.trim()) item.set.position = request.position.trim();
+    if (request.email?.trim()) item.set.email = request.email.trim().toLowerCase();
+
+    if (request.accountNumber) {
+      try {
+        item.set.bank = await payPlanService.confirmAccount(
+          request.bankName ?? "",
+          request.accountNumber
+        );
+      } catch (error) {
+        return block((error as Error).message);
+      }
+      const holder = item.set.bank.account_name;
+      if (!namesOverlap(holder, item.set.name ?? item.name)) {
+        item.notes.push(`⚠️ The bank says this account belongs to ${holder}`);
+      }
+    } else if (request.bankName) {
+      return block("A bank was given without an account number");
+    }
+
+    if (request.action === "update" && Object.keys(item.set).length === 0) {
+      return block("Nothing to change was given");
+    }
+    return item;
+  }
+
+  async draft(context: ChatContext, requests: StaffChangeRequest[]) {
+    if (requests.length === 0) throw new BadRequestError("No changes were given");
+    if (requests.length > 100) {
+      throw new BadRequestError("At most 100 staff changes at a time");
+    }
+
+    const [employees, unfinished] = await Promise.all([
+      Employee.find({ isDeleted: { $ne: true } }).lean<IEmployee[]>(),
+      bachsClient.isConfigured
+        ? transactionsService.getUnfinishedPayments(bachsClient.mode)
+        : [],
+    ]);
+    const unfinishedIds = new Set(
+      unfinished.map((tx) => String((tx.employee as any)?._id ?? tx.employee))
+    );
+
+    const items: IStaffChangeItem[] = [];
+    const seen = new Set<string>();
+    for (const request of requests) {
+      const item = await this.buildItem(request, employees, unfinishedIds);
+      const key = String(item.employee ?? item.name.toLowerCase());
+      if (!item.blockedReason && seen.has(key)) item.blockedReason = "Listed twice";
+      seen.add(key);
+      items.push(item);
+    }
+
+    const replaced = await StaffChange.find({
+      chatId: context.chatId,
+      status: StaffChangeStatus.DRAFT,
+    })
+      .select("cardMessageId")
+      .lean();
+    await StaffChange.updateMany(
+      { chatId: context.chatId, status: StaffChangeStatus.DRAFT },
+      { $set: { status: StaffChangeStatus.CANCELLED } }
+    );
+
+    const change = await StaffChange.create({
+      chatId: context.chatId,
+      requestedBy: context.userId,
+      items,
+      expiresAt: new Date(Date.now() + CHANGE_LIFETIME_MS),
+    });
+
+    return {
+      change: change.toObject() as IStaffChange,
+      replacedCards: replaced
+        .map((old) => old.cardMessageId)
+        .filter((id): id is number => typeof id === "number"),
+    };
+  }
+
+  setCardMessage(changeId: unknown, messageId: number) {
+    return StaffChange.updateOne(
+      { _id: changeId },
+      { $set: { cardMessageId: messageId } }
+    );
+  }
+
+  async cancel(changeId: string, chatId: number) {
+    const cancelled = await StaffChange.findOneAndUpdate(
+      { _id: changeId, chatId, status: StaffChangeStatus.DRAFT },
+      { $set: { status: StaffChangeStatus.CANCELLED } }
+    ).lean();
+    return Boolean(cancelled);
+  }
+
+  /** Applies a stored set of changes once. What is changed comes from the stored card only. */
+  async apply(changeId: string, chatId: number): Promise<IStaffChange> {
+    const change = Types.ObjectId.isValid(changeId)
+      ? await StaffChange.findOneAndUpdate(
+          {
+            _id: changeId,
+            chatId,
+            status: StaffChangeStatus.DRAFT,
+            expiresAt: { $gt: new Date() },
+          },
+          { $set: { status: StaffChangeStatus.APPLYING } },
+          { new: true }
+        ).lean<IStaffChange>()
+      : null;
+    if (!change) {
+      throw new BadRequestError(
+        "These changes are no longer waiting. Ask for them again and I will show a fresh card."
+      );
+    }
+
+    for (const item of readyItems(change)) {
+      if (item.action === "add") {
+        await Employee.create({
+          name: item.set.name ?? item.name,
+          email: item.set.email ?? null,
+          position: item.set.position ?? DEFAULT_POSITION,
+          salary: item.set.salary,
+          bank: item.set.bank ?? null,
+        });
+      } else if (item.action === "remove") {
+        await employeeService.delete(String(item.employee));
+      } else {
+        await Employee.updateOne(
+          { _id: item.employee, isDeleted: { $ne: true } },
+          { $set: item.set }
+        );
+      }
+    }
+
+    await StaffChange.updateOne(
+      { _id: change._id },
+      { $set: { status: StaffChangeStatus.APPLIED } }
+    );
+    return change;
+  }
+}
+
+const staffChangeService = new StaffChangeService();
+
+export default staffChangeService;

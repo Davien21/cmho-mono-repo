@@ -14,7 +14,8 @@ shows a plan, and money moves only when they tap the Pay button under it.
 | `ANTHROPIC_API_KEY`         | Key for the Claude model that reads lists and runs the chat.      |
 | `PAYROLL_CHAT_MODEL`        | Optional Claude model id. Default is `claude-haiku-5-5`.          |
 
-It also needs `BACHS_API_KEY`, which the API already uses.
+It also needs `BACHS_API_KEY`, which the API already uses. Voice notes are written down with
+`GEMINI_API_KEY` (Claude does not take audio); without it the bot asks for typed text.
 
 Someone who is not on the list is told their own id when they write to the bot, so adding a
 person is: they message the bot, they send you the number, you add it to the variable.
@@ -56,4 +57,7 @@ none, because Bachs needs one to open a staff account.
 | `payroll-chat.tools.ts`   | What the model may call.                                        |
 | `pay-plan.service.ts`     | Building, narrowing and starting plans.                         |
 | `matching.ts`             | Matching listed names to employees and bank names to banks.     |
-| `plan-card.ts`            | The text and buttons of plan and result messages.               |
+| `plan-card.ts`            | The text and buttons of plan, staff and result messages.        |
+| `plan-pdf.ts`             | The PDF table sent for plans of more than five people.          |
+| `staff-change.service.ts` | Adding, changing and removing staff, applied on a Confirm tap.  |
+| `voice.ts`                | Writing down voice notes.                                       |

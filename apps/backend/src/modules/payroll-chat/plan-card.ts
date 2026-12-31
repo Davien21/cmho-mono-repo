@@ -7,6 +7,11 @@ import {
 import { escapeHtml, naira, people } from "./format";
 import { IPayPlan, IPayPlanLine, payableLines } from "./pay-plan.model";
 import type { PlanTotals } from "./pay-plan.service";
+import {
+  IStaffChange,
+  IStaffChangeItem,
+  readyItems,
+} from "./staff-change.model";
 import type { InlineKeyboard } from "./telegram.client";
 
 const MESSAGE_LIMIT = 3800;
@@ -48,6 +53,37 @@ const splitIntoMessages = (blocks: string[]) => {
   return messages;
 };
 
+const totalsText = (totals: PlanTotals) => {
+  const balance =
+    totals.shortKobo > 0
+      ? `Balance ${naira(totals.availableKobo)} ⚠️ short by ${naira(totals.shortKobo)}`
+      : `Balance ${naira(totals.availableKobo)} ✅`;
+  return `<b>Total ${naira(totals.totalKobo)}</b> (${naira(totals.chargesKobo)} bank charges)\n${balance}`;
+};
+
+/** A plan too long for a message goes out as a PDF with this under it. */
+export const LONG_PLAN = 5;
+
+export const renderPlanSummary = (plan: IPayPlan, totals: PlanTotals) => {
+  const payable = payableLines(plan);
+  const count = (label: string, n: number) => (n > 0 ? `${n} ${label}` : null);
+  const flags = [
+    count("new", payable.filter((line) => line.isNewPerson).length),
+    count(
+      "to check ⚠️",
+      payable.filter((line) => line.notes.some((note) => note.startsWith("⚠️"))).length
+    ),
+    count("cannot be paid", plan.lines.length - payable.length),
+  ].filter(Boolean);
+
+  return [
+    `<b>Pay plan</b> · ${people(payable.length)}`,
+    totalsText(totals),
+    ...(flags.length > 0 ? [flags.join(" · ")] : []),
+    ...(plan.mode === "sandbox" ? ["<i>Test mode: no real money moves.</i>"] : []),
+  ].join("\n");
+};
+
 export const renderPlan = (
   plan: IPayPlan,
   totals: PlanTotals,
@@ -78,20 +114,7 @@ export const renderPlan = (
     );
   }
 
-  if (payable.length > 0) {
-    const balance =
-      totals.shortKobo > 0
-        ? `Balance ${naira(totals.availableKobo)} — ⚠️ short by ${naira(totals.shortKobo)}`
-        : `Balance ${naira(totals.availableKobo)} — ✅ enough`;
-    blocks.push(
-      [
-        `Salaries ${naira(totals.salariesKobo)}`,
-        `Bank charges ${naira(totals.chargesKobo)}`,
-        `<b>Total ${naira(totals.totalKobo)}</b>`,
-        balance,
-      ].join("\n")
-    );
-  }
+  if (payable.length > 0) blocks.push(totalsText(totals));
 
   if (plan.mode === "sandbox") {
     blocks.push("<i>Test mode: no real money moves.</i>");
@@ -202,4 +225,65 @@ export const resultButtons = (progress: PlanProgress): InlineKeyboard | undefine
       { text: `Return: ${name}`, callback_data: `return:${tx._id}` },
     ];
   });
+};
+
+const salaryText = (salary: number) => naira(Math.round(salary * 100));
+
+const staffRows = (item: IStaffChangeItem) => {
+  const name = `<b>${escapeHtml(item.name)}</b>`;
+  if (item.action === "remove") return [`🗑 Remove ${name}`];
+
+  const details: string[] = [];
+  const { set } = item;
+  if (set.name) details.push(`Name: ${escapeHtml(set.name)}`);
+  if (set.salary !== undefined) {
+    details.push(
+      item.salaryBefore !== null && item.action === "update"
+        ? `Salary: ${salaryText(item.salaryBefore)} → ${salaryText(set.salary)}`
+        : `Salary: ${salaryText(set.salary)}`
+    );
+  }
+  if (set.position) details.push(`Position: ${escapeHtml(set.position)}`);
+  if (set.email) details.push(`Email: ${escapeHtml(set.email)}`);
+  if (set.bank) {
+    details.push(
+      escapeHtml(
+        `Bank: ${set.bank.bank_name} ${set.bank.account_number} · ${set.bank.account_name}`
+      )
+    );
+  }
+  item.notes.forEach((note) => details.push(escapeHtml(note)));
+
+  const title = item.action === "add" ? `➕ Add ${name}` : `✏️ Change ${name}`;
+  return [title, ...details.map((detail) => `    • ${detail}`)];
+};
+
+export const renderStaffChange = (change: IStaffChange): string[] => {
+  const ready = readyItems(change);
+  const blocked = change.items.filter((item) => item.blockedReason);
+  const count = ready.length === 1 ? "1 change" : `${ready.length} changes`;
+
+  const blocks = [`<b>Staff list</b> · ${count}`];
+  ready.forEach((item) => blocks.push(staffRows(item).join("\n")));
+  if (blocked.length > 0) {
+    const rows = blocked.map(
+      (item) => `• ${escapeHtml(item.name)}: ${escapeHtml(item.blockedReason ?? "")}`
+    );
+    blocks.push(`<b>Cannot do</b>\n${rows.join("\n")}`);
+  }
+  return splitIntoMessages(blocks);
+};
+
+export const staffChangeButtons = (change: IStaffChange): InlineKeyboard | undefined => {
+  const ready = readyItems(change).length;
+  if (ready === 0) return undefined;
+  return [
+    [
+      {
+        text: `✅ Confirm ${ready === 1 ? "this change" : `${ready} changes`}`,
+        callback_data: `staff:${change._id}`,
+      },
+    ],
+    [{ text: "Cancel", callback_data: `staffcancel:${change._id}` }],
+  ];
 };

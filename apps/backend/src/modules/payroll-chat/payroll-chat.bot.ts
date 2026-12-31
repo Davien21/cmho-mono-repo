@@ -9,14 +9,21 @@ import payrollChatAgent, { canRead, UserFile } from "./payroll-chat.agent";
 import { PayrollChat, PayrollChatState } from "./payroll-chat.model";
 import { ChatActions } from "./payroll-chat.tools";
 import { naira, people } from "./format";
+import staffChangeService from "./staff-change.service";
+import { renderPlanPdf } from "./plan-pdf";
 import {
+  LONG_PLAN,
   planButtons,
   progressOf,
   renderPlan,
+  renderPlanSummary,
   renderProgress,
   renderResult,
+  renderStaffChange,
   resultButtons,
+  staffChangeButtons,
 } from "./plan-card";
+import voiceNotes from "./voice";
 import telegramClient, {
   TelegramMessage,
   TelegramUpdate,
@@ -31,13 +38,7 @@ const QUIET_AFTER_RETURN_MS = 2 * 60 * 1000;
 // waiting for the five-minute check or for the provider's own notice.
 const RESULT_CHECK_MS = 8000;
 
-const WELCOME = `Hello. I help you pay salaries.
-
-Send me who to pay and how much: a photo, a screenshot, a PDF, or just type it, for example "0123456789 GTB 50,000". Or say "same as last month".
-
-If something is missing, I will ask.
-
-I will show you a plan first. Nothing is sent until you tap Pay.`;
+const WELCOME = `Send who to pay and how much: a photo, a voice note or text. Nothing is sent until you tap Pay.`;
 
 const allowedUserIds = () =>
   new Set(
@@ -120,12 +121,12 @@ class PayrollChatBot {
     userId: number,
     messages: TelegramMessage[]
   ) {
-    const text = messages
+    const typed = messages
       .map((message) => message.text ?? message.caption ?? "")
       .filter(Boolean)
       .join("\n");
 
-    if (/^\/(start|new)\b/.test(text)) {
+    if (/^\/(start|new)\b/.test(typed)) {
       await payrollChatAgent.forget(chatId);
       await PayrollChat.updateOne(
         { chatId },
@@ -143,13 +144,15 @@ class PayrollChatBot {
     void telegramClient.showTyping(chatId);
 
     try {
+      const spoken = await this.hear(chatId, messages);
+      const text = [typed, spoken].filter(Boolean).join("\n");
       const files = await this.readFiles(messages);
       const answer = await payrollChatAgent.reply(
         { chatId, userId },
         { text, files, userName: messages[0].from?.first_name },
         this.actionsFor(chatId)
       );
-      await telegramClient.sendMessage(chatId, answer);
+      if (answer) await telegramClient.sendMessage(chatId, answer);
     } catch (error) {
       logger.error(`Payroll chat request failed: ${error}`);
       const isFileProblem = error instanceof UnreadableFile;
@@ -162,6 +165,35 @@ class PayrollChatBot {
     } finally {
       clearInterval(typing);
     }
+  }
+
+  // What was heard is shown back first, so a misheard name or amount is seen before any plan.
+  private async hear(chatId: number, messages: TelegramMessage[]) {
+    const heard: string[] = [];
+    for (const message of messages) {
+      const clip = message.voice ?? message.audio;
+      if (!clip) continue;
+      if (!voiceNotes.isConfigured) {
+        throw new UnreadableFile("Voice notes are not set up yet. Please type it instead.");
+      }
+
+      let words: string;
+      try {
+        words = await voiceNotes.transcribe(
+          await this.fetch(clip),
+          clip.mime_type ?? "audio/ogg"
+        );
+      } catch (error) {
+        if (error instanceof UnreadableFile) throw error;
+        throw new UnreadableFile("I could not make out that voice note. Please try again or type it.");
+      }
+      await telegramClient.sendMessage(chatId, `🎤 ${words}`);
+      heard.push(words);
+    }
+
+    return heard.length > 0
+      ? `[Spoken, then written down by a machine. Names may be misspelled: match them to the staff list by sound, and ask if you are not sure who was meant.]\n${heard.join("\n")}`
+      : "";
   }
 
   private async readFiles(messages: TelegramMessage[]): Promise<UserFile[]> {
@@ -210,6 +242,22 @@ class PayrollChatBot {
           await telegramClient.removeButtons(chatId, messageId).catch(() => undefined);
         }
 
+        const payCount = plan.lines.filter((line) => !line.blockedReason).length;
+        if (payCount > LONG_PLAN) {
+          const sent = await telegramClient.sendDocument(
+            chatId,
+            {
+              name: "pay-plan.pdf",
+              data: await renderPlanPdf(plan, totals),
+              mimeType: "application/pdf",
+            },
+            renderPlanSummary(plan, totals),
+            { html: true, buttons: isDraft ? planButtons(plan, totals) : undefined }
+          );
+          if (isDraft) await payPlanService.setCardMessage(plan._id, sent.message_id);
+          return totals;
+        }
+
         const texts = renderPlan(plan, totals, options);
         for (const [index, text] of texts.entries()) {
           const isLast = index === texts.length - 1;
@@ -223,6 +271,20 @@ class PayrollChatBot {
         }
 
         return totals;
+      },
+      showStaffChange: async (change, replacedCards) => {
+        for (const messageId of replacedCards) {
+          await telegramClient.removeButtons(chatId, messageId).catch(() => undefined);
+        }
+        const texts = renderStaffChange(change);
+        for (const [index, text] of texts.entries()) {
+          const isLast = index === texts.length - 1;
+          const sent = await telegramClient.sendMessage(chatId, text, {
+            html: true,
+            buttons: isLast ? staffChangeButtons(change) : undefined,
+          });
+          if (isLast) await staffChangeService.setCardMessage(change._id, sent.message_id);
+        }
       },
     };
   }
@@ -247,6 +309,15 @@ class PayrollChatBot {
       else if (action === "cancel") await this.cancel(chatId, id, message.message_id);
       else if (action === "retry") await this.retry(chatId, id, message.message_id);
       else if (action === "return") await this.returnMoney(chatId, id, message.message_id);
+      else if (action === "staff") await this.applyStaffChange(chatId, id, message.message_id);
+      else if (action === "staffcancel") {
+        const wasWaiting = await staffChangeService.cancel(id, chatId);
+        await telegramClient.removeButtons(chatId, message.message_id);
+        await telegramClient.sendMessage(
+          chatId,
+          wasWaiting ? "Cancelled. The staff list is unchanged." : "Those changes were no longer waiting."
+        );
+      }
     } catch (error) {
       if (!(error as { isOperational?: boolean }).isOperational) {
         logger.error(`Payroll chat button ${action} failed: ${error}`);
@@ -293,6 +364,20 @@ class PayrollChatBot {
         ? "Cancelled. Nothing was sent."
         : "That plan was no longer waiting, so there was nothing to cancel."
     );
+  }
+
+  private async applyStaffChange(chatId: number, changeId: string, cardMessageId: number) {
+    try {
+      const change = await staffChangeService.apply(changeId, chatId);
+      const done = change.items.filter((item) => !item.blockedReason);
+      const verb = { add: "Added", update: "Updated", remove: "Removed" } as const;
+      await telegramClient.sendMessage(
+        chatId,
+        `✅ Done.\n${done.map((item) => `${verb[item.action]} ${item.name}`).join("\n")}`
+      );
+    } finally {
+      await telegramClient.removeButtons(chatId, cardMessageId).catch(() => undefined);
+    }
   }
 
   private async planOf(transactionId: string, chatId: number) {
