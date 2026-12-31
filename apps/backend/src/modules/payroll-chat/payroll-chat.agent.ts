@@ -47,10 +47,9 @@ Here's what I can do:
 1. Send money to people
 2. Schedule future payments
 3. Check your current balance
-4. List out who's on your staff list or even what they were last paid
-5. Add, remove or change staff and their details
-6. Ask any questions about your staff or payments
-7. Generate reports of your activities
+4. Add, remove or change staff and their details
+5. Ask any questions about your staff or payments
+6. Generate reports of your activities
 
 To work with me, send a text, photo, or even a voice note of what you want me to do.
 If you have a specific question on any of these features, or want some examples of the kind of things you can do with any of them, please feel free to ask.
