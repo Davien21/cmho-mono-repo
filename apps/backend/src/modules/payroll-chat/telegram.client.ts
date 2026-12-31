@@ -93,7 +93,7 @@ class TelegramClient {
             reply_markup: {
               keyboard: [[{ text: options.askForPhone, request_contact: true }]],
               resize_keyboard: true,
-              one_time_keyboard: true,
+              is_persistent: true,
             },
           }
         : {}),

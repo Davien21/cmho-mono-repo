@@ -163,13 +163,21 @@ class PayrollChatBot {
     }
 
     logger.info(`Payroll chat turned away Telegram user ${userId}`);
+    const typedANumber = /^\+?[\d\s-]{10,}$/.test((message.text ?? "").trim());
+    const words = contact
+      ? contact.user_id === userId
+        ? "That number is not allowed to use this chat."
+        : "That is someone else's contact. Tap the Share my number button instead."
+      : typedANumber
+        ? "Typing the number does not work. Tap the 📱 Share my number button below the message box."
+        : "This chat is private. To get in, tap the 📱 Share my number button below the message box.";
     await telegramClient
       .sendMessage(
         chatId,
-        contact
-          ? "That number is not allowed to use this chat."
-          : "This chat is private. Share your phone number to check whether you are allowed in.",
-        contact ? { removeKeyboard: true } : { askForPhone: "Share my number" }
+        words,
+        contact?.user_id === userId
+          ? { removeKeyboard: true }
+          : { askForPhone: "📱 Share my number" }
       )
       .catch(() => undefined);
     return false;
