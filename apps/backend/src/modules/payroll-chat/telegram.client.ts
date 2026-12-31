@@ -171,6 +171,14 @@ class TelegramClient {
     }).catch(ignoreUnchanged);
   }
 
+  /** Removes a message from the chat, including one the person sent. */
+  deleteMessage(chatId: number, messageId: number) {
+    return this.call("deleteMessage", {
+      chat_id: chatId,
+      message_id: messageId,
+    }).catch(() => undefined);
+  }
+
   answerCallback(callbackId: string, text?: string) {
     return this.call("answerCallbackQuery", {
       callback_query_id: callbackId,

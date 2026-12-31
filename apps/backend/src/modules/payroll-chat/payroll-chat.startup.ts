@@ -3,6 +3,7 @@ import { env } from "../../config/env";
 import logger from "../../config/logger";
 import payrollChatAgent from "./payroll-chat.agent";
 import payrollChatBot from "./payroll-chat.bot";
+import pinService from "./pin.service";
 import telegramClient from "./telegram.client";
 
 const PLAN_WATCH_MS = 4000;
@@ -61,6 +62,13 @@ export function startPayrollChat() {
     );
     logger.info("Payroll chat is on (asking Telegram for messages)");
   }
+
+  pinService
+    .applyResets(env.TELEGRAM_PIN_RESET)
+    .then((cleared) => {
+      if (cleared.length > 0) logger.info(`Payroll chat PIN cleared for ${cleared.join(", ")}`);
+    })
+    .catch((error) => logger.error(`Payroll chat PIN reset: ${error}`));
 
   setInterval(() => {
     payrollChatBot

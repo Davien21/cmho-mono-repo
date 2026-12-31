@@ -13,6 +13,7 @@ import {
 } from "./payroll-chat.model";
 import { ChatActions } from "./payroll-chat.tools";
 import { naira, people } from "./format";
+import pinService, { PIN_PATTERN, PinStatus } from "./pin.service";
 import staffChangeService from "./staff-change.service";
 import { renderPlanPdf } from "./plan-pdf";
 import {
@@ -41,6 +42,15 @@ const QUIET_AFTER_RETURN_MS = 2 * 60 * 1000;
 // While someone is watching a plan being paid, results are asked for this often instead of
 // waiting for the five-minute check or for the provider's own notice.
 const RESULT_CHECK_MS = 8000;
+
+const HELD_WHILE_LOCKED = 10;
+
+const PIN_PROMPTS: Record<Exclude<PinStatus, "open">, string> = {
+  unset: "Choose a PIN of 4 to 6 digits to protect this chat, and send it now.",
+  confirming: "Send the same PIN once more to confirm.",
+  locked: "Enter your PIN.",
+  blocked: "Too many wrong tries. Try again in 15 minutes.",
+};
 
 const WELCOME = `Send who to pay and how much: a photo, a voice note or text. Nothing is sent until you tap Pay.`;
 
@@ -84,6 +94,7 @@ class PayrollChatBot {
     number,
     { messages: TelegramMessage[]; timer: NodeJS.Timeout }
   >();
+  private heldWhileLocked = new Map<number, TelegramMessage[]>();
   private lastReturnAt = 0;
   private lastResultCheckAt = 0;
   private isWatching = false;
@@ -121,8 +132,9 @@ class PayrollChatBot {
     if (message.chat.type !== "private" || !userId) return;
 
     this.admit(message, userId)
-      .then((isIn) => {
-        if (isIn && !message.contact) this.gather(chatId, userId, message);
+      .then(async (isIn) => {
+        if (!isIn || message.contact) return;
+        if (await this.passPin(message, userId)) this.gather(chatId, userId, message);
       })
       .catch((error) => logger.error(`Payroll chat ${chatId}: ${error}`));
   }
@@ -161,6 +173,71 @@ class PayrollChatBot {
       )
       .catch(() => undefined);
     return false;
+  }
+
+  /**
+   * The chat locks after ten quiet minutes. What arrives while it is locked is held and
+   * handled once the PIN is in, so nobody has to send a list twice. A message that is a PIN
+   * is deleted from the chat and never reaches the model.
+   */
+  private async passPin(message: TelegramMessage, userId: number) {
+    const chatId = message.chat.id;
+    const status = await pinService.status(userId);
+    if (status === "open") {
+      await pinService.touch(userId);
+      return true;
+    }
+
+    const text = (message.text ?? "").trim();
+    const pin = PIN_PATTERN.test(text) ? text : null;
+    if (pin) await telegramClient.deleteMessage(chatId, message.message_id);
+    const say = (words: string) => telegramClient.sendMessage(chatId, words);
+
+    if (status === "blocked") {
+      await say(PIN_PROMPTS.blocked);
+      return false;
+    }
+
+    if (!pin) {
+      const held = this.heldWhileLocked.get(chatId) ?? [];
+      this.heldWhileLocked.set(chatId, [...held, message].slice(-HELD_WHILE_LOCKED));
+      await say(PIN_PROMPTS[status]);
+      return false;
+    }
+
+    if (status === "unset") {
+      await say((await pinService.propose(userId, pin)) ?? PIN_PROMPTS.confirming);
+      return false;
+    }
+
+    if (status === "confirming") {
+      if (await pinService.confirm(userId, pin)) {
+        await say("PIN set. I will ask for it after ten quiet minutes.");
+        this.releaseHeld(chatId, userId);
+      } else {
+        await say(`Those two did not match. ${PIN_PROMPTS.unset}`);
+      }
+      return false;
+    }
+
+    const { ok, triesLeft } = await pinService.verify(userId, pin);
+    if (!ok) {
+      await say(
+        triesLeft > 0
+          ? `Wrong PIN. ${triesLeft} ${triesLeft === 1 ? "try" : "tries"} left.`
+          : PIN_PROMPTS.blocked
+      );
+      return false;
+    }
+    if (!this.releaseHeld(chatId, userId)) await say("Unlocked.");
+    return false;
+  }
+
+  private releaseHeld(chatId: number, userId: number) {
+    const held = this.heldWhileLocked.get(chatId) ?? [];
+    this.heldWhileLocked.delete(chatId);
+    held.forEach((message) => this.gather(chatId, userId, message));
+    return held.length > 0;
   }
 
   private gather(chatId: number, userId: number, message: TelegramMessage) {
@@ -358,6 +435,14 @@ class PayrollChatBot {
       await telegramClient.answerCallback(callbackId, "This chat is private.");
       return;
     }
+
+    const pinStatus = await pinService.status(userId);
+    if (pinStatus !== "open") {
+      await telegramClient.answerCallback(callbackId, "Enter your PIN first.");
+      await telegramClient.sendMessage(chatId, `${PIN_PROMPTS[pinStatus]} Then tap the button again.`);
+      return;
+    }
+    await pinService.touch(userId);
 
     const [action, id] = data.split(":");
     await telegramClient.answerCallback(callbackId);

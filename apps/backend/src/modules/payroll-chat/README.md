@@ -22,6 +22,13 @@ Someone new is asked to tap "Share my number". Telegram sends the bot their own 
 are let in only if it is in `TELEGRAM_ALLOWED_PHONES`. Taking a number off the list locks that
 person out again.
 
+Everyone sets a PIN of 4 to 6 digits on first use. The chat locks after ten quiet minutes and
+asks for it again; five wrong tries block that person for fifteen minutes. PINs are stored as
+bcrypt hashes and the message holding one is deleted from the chat. A PIN guards against someone
+picking up an unlocked phone, not against a leaked database: four digits can be tried offline.
+To clear a forgotten PIN, set `TELEGRAM_PIN_RESET` to `<telegram id>:<any word>` and restart; each
+entry works once.
+
 In production the API registers `/api/v1/webhooks/telegram` with Telegram at start-up. In
 development it asks Telegram for messages instead, because Telegram cannot reach a laptop.
 **Use a separate test bot in development**: asking for messages removes the bot's webhook, which

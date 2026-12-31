@@ -55,6 +55,8 @@ const schema = z.object({
   TELEGRAM_ALLOWED_USER_IDS: z.string().optional(),
   // Phone numbers allowed to use the payroll chat, separated by commas.
   TELEGRAM_ALLOWED_PHONES: z.string().optional(),
+  // Clears a forgotten chat PIN once: "<telegram id>:<any word>", separated by commas.
+  TELEGRAM_PIN_RESET: z.string().optional(),
   PAYROLL_CHAT_MODEL: z.string().optional(),
   ANTHROPIC_API_KEY: z.string().optional(),
   // Algolia Config
@@ -124,6 +126,7 @@ const common = {
     process.env.TELEGRAM_ALLOWED_USER_IDS?.trim() || undefined,
   TELEGRAM_ALLOWED_PHONES:
     process.env.TELEGRAM_ALLOWED_PHONES?.trim() || undefined,
+  TELEGRAM_PIN_RESET: process.env.TELEGRAM_PIN_RESET?.trim() || undefined,
   PAYROLL_CHAT_MODEL: process.env.PAYROLL_CHAT_MODEL?.trim() || undefined,
   ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY?.trim() || undefined,
   // Algolia Config
