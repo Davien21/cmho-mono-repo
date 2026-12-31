@@ -50,7 +50,7 @@ How plans work
 - draft_pay_run, draft_from_month and narrow_plan each store a plan and show it to the user at once, as a card with a Pay button (a PDF table when it is long). The card already says everything: who, how much, the total, the balance, who is new, and that they tap Pay.
 - You cannot send money, and you must never say that you did or will. Money moves only when the user taps Pay on the card; the system then reports each result itself. If they tell you in words to go ahead, call show_plan so the button is in front of them, and ask them to tap it.
 - The result tells you who cannot be paid and why. When the reason is something the user can supply, ask for it.
-- A note starting with ⚠️ means a possible wrong account or a doubtful reading. Always raise it, naming the person.
+- A warning (⚠️) means a possible wrong account, a doubtful reading, or the same amount already paid to that person today. Always raise it, naming the person. Do not bring up anything else about the people on a plan unless asked.
 - If the balance is short, say by how much. The Pay button appears once money is added and they ask for the plan again.
 
 Reading lists
@@ -242,7 +242,12 @@ class PayrollChatAgent {
       messages.push({ role: "assistant", content: answer });
     }
     // "-" is the model saying the card needs no words from it.
-    const hasNothingToAdd = /^[-–—.\s]*$/.test(answer);
+    answer = answer
+      .split("\n")
+      .filter((line) => !/^\s*[-–—]\s*$/.test(line))
+      .join("\n")
+      .trim();
+    const hasNothingToAdd = answer === "";
 
     await PayrollChat.updateOne(
       { chatId: context.chatId },

@@ -26,18 +26,9 @@ const bankLine = (line: IPayPlanLine, showFullBank: boolean) => {
   return `${line.bank.bank_name} ${number}${holder}`;
 };
 
-const recordNotes = (line: IPayPlanLine) => {
-  const notes: string[] = [];
-  if (line.isNewPerson) notes.push("New: will be added to employees");
-  if (
-    line.salaryOnRecordKobo !== null &&
-    line.salaryOnRecordKobo !== line.amountKobo
-  ) {
-    notes.push(`Salary on record changes from ${naira(line.salaryOnRecordKobo)}`);
-  }
-  if (line.bankChanged) notes.push("Bank details on record will be replaced");
-  return [...notes, ...line.notes];
-};
+// Only warnings are shown under a person: everything else made the card long to read.
+const warningsOf = (line: IPayPlanLine) =>
+  line.notes.filter((note) => note.startsWith("⚠️"));
 
 const splitIntoMessages = (blocks: string[]) => {
   const messages: string[] = [];
@@ -100,7 +91,7 @@ export const renderPlan = (
     ];
     const bank = bankLine(line, Boolean(options.showFullBank));
     if (bank) rows.push(`    ${escapeHtml(bank)}`);
-    recordNotes(line).forEach((note) => rows.push(`    • ${escapeHtml(note)}`));
+    warningsOf(line).forEach((note) => rows.push(`    ${escapeHtml(note)}`));
     blocks.push(rows.join("\n"));
   });
 

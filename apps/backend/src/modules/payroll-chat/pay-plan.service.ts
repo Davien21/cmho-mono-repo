@@ -89,9 +89,25 @@ export const previousMonth = (month: string) => {
 const placeholderEmail = (employeeId: unknown) =>
   `payroll+${employeeId}@cmho.xyz`;
 
-const paidByEmployee = async (month: string, statuses: TransactionStatus[]) => {
+const LAGOS_UTC_OFFSET_HOURS = 1;
+
+const todayRange = () => {
+  const [year, month, day] = new Intl.DateTimeFormat("en-CA", {
+    timeZone: PAYROLL_TIMEZONE,
+  })
+    .format(new Date())
+    .split("-")
+    .map(Number);
+  return { $gte: new Date(Date.UTC(year, month - 1, day, -LAGOS_UTC_OFFSET_HOURS)) };
+};
+
+const paidByEmployee = async (
+  when: string | { $gte: Date },
+  statuses: TransactionStatus[]
+) => {
+  const createdAt = typeof when === "string" ? monthRange(when) : when;
   const rows = await Transaction.aggregate<{ _id: unknown; kobo: number }>([
-    { $match: { createdAt: monthRange(month), status: { $in: statuses } } },
+    { $match: { createdAt, status: { $in: statuses } } },
     { $group: { _id: "$employee", kobo: { $sum: "$amountInKobo" } } },
   ]);
   return new Map(rows.map((row) => [String(row._id), row.kobo]));
@@ -176,17 +192,14 @@ class PayPlanService {
     readerSaysThousands = false
   ): Promise<IPayPlanLine[]> {
     const mode = bachsClient.mode;
-    const thisMonth = monthOf(new Date());
-    const [employees, unfinished, paidThisMonth, paidLastMonth] =
-      await Promise.all([
-        Employee.find({ isDeleted: { $ne: true } }).lean<IEmployee[]>(),
-        transactionsService.getUnfinishedPayments(mode),
-        paidByEmployee(thisMonth, [
-          TransactionStatus.SUCCESS,
-          TransactionStatus.PENDING,
-        ]),
-        paidByEmployee(previousMonth(thisMonth), [TransactionStatus.SUCCESS]),
-      ]);
+    const [employees, unfinished, paidToday] = await Promise.all([
+      Employee.find({ isDeleted: { $ne: true } }).lean<IEmployee[]>(),
+      transactionsService.getUnfinishedPayments(mode),
+      paidByEmployee(todayRange(), [
+        TransactionStatus.SUCCESS,
+        TransactionStatus.PENDING,
+      ]),
+    ]);
     const unfinishedIds = new Set(
       unfinished.map((tx) => String((tx.employee as any)?._id ?? tx.employee))
     );
@@ -294,7 +307,6 @@ class PayPlanService {
           line.bankChanged = Boolean(employee?.bank);
           if (!person.name && !employee) {
             line.name = resolved.bank.account_name;
-            line.notes.push("Name taken from the bank's record of this account");
           } else if (!namesOverlap(resolved.bank.account_name, line.name)) {
             line.notes.push(
               `⚠️ The bank says this account belongs to ${resolved.bank.account_name}`
@@ -317,13 +329,9 @@ class PayPlanService {
       if (unfinishedIds.has(id)) {
         block("Has a salary payment that is not finished yet");
       }
-      const already = paidThisMonth.get(id);
-      if (already) {
-        line.notes.push(`Already paid ${naira(already)} this month`);
-      }
-      const lastMonth = paidLastMonth.get(id);
-      if (lastMonth && lastMonth !== line.amountKobo) {
-        line.notes.push(`Last month: ${naira(lastMonth)}`);
+      // The one repeat worth stopping for: the same list sent twice in a day.
+      if (paidToday.get(id) === line.amountKobo) {
+        line.notes.push(`⚠️ Already paid ${naira(line.amountKobo)} today`);
       }
     }
 

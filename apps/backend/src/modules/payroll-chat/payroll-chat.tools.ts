@@ -235,9 +235,9 @@ const summarisePlan = (plan: IPayPlan, totals: PlanTotals) => {
       .map((l) => l.name),
     bank_on_record_changes: payable.filter((l) => l.bankChanged).map((l) => l.name),
     amounts: plan.lines.map((l) => `${l.name}: ${naira(l.amountKobo)}`),
-    notes: payable
-      .filter((l) => l.notes.length > 0)
-      .map((l) => ({ name: l.name, notes: l.notes })),
+    warnings: payable
+      .map((l) => ({ name: l.name, notes: l.notes.filter((n) => n.startsWith("⚠️")) }))
+      .filter((entry) => entry.notes.length > 0),
   };
 };
 

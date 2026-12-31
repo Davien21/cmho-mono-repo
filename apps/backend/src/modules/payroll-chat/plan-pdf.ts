@@ -11,13 +11,23 @@ const MUTED = "#5b6470";
 const RULE = "#d8dde3";
 const STRIPE = "#f5f7f9";
 
-const COLUMNS = [
+type Column = { title: string; width: number; align: "left" | "right" };
+
+const COLUMNS: Column[] = [
+  { title: "#", width: 24, align: "left" },
+  { title: "Name", width: 190, align: "left" },
+  { title: "Bank and account", width: 190, align: "left" },
+  { title: "Amount (NGN)", width: 111, align: "right" },
+];
+
+// The warning column is added only when a plan has something to check.
+const COLUMNS_WITH_WARNINGS: Column[] = [
   { title: "#", width: 24, align: "left" },
   { title: "Name", width: 150, align: "left" },
   { title: "Bank and account", width: 150, align: "left" },
   { title: "Amount (NGN)", width: 80, align: "right" },
-  { title: "Notes", width: 111, align: "left" },
-] as const;
+  { title: "Check", width: 111, align: "left" },
+];
 
 // The built-in PDF fonts cover Western European letters only: no naira sign, no dotted vowels.
 const plain = (text: string) =>
@@ -34,15 +44,11 @@ const amount = (kobo: number) =>
     maximumFractionDigits: 2,
   });
 
-const notesOf = (line: IPayPlanLine) => {
-  const notes: string[] = [];
-  if (line.isNewPerson) notes.push("New: will be added to staff");
-  if (line.salaryOnRecordKobo !== null && line.salaryOnRecordKobo !== line.amountKobo) {
-    notes.push(`Salary on record was ${amount(line.salaryOnRecordKobo)}`);
-  }
-  if (line.bankChanged) notes.push("Bank details replaced");
-  return [...notes, ...line.notes].map(plain).join("\n");
-};
+const warningsOf = (line: IPayPlanLine) =>
+  line.notes
+    .filter((note) => note.startsWith("⚠️"))
+    .map((note) => plain(note.replace(/^⚠️?\s*/, "")))
+    .join("\n");
 
 /** The full breakdown of a plan as a table, for plans too long to read in a chat message. */
 export const renderPlanPdf = (plan: IPayPlan, totals: PlanTotals): Promise<Buffer> =>
@@ -57,6 +63,8 @@ export const renderPlanPdf = (plan: IPayPlan, totals: PlanTotals): Promise<Buffe
     const bottom = () => doc.page.height - MARGIN;
     const payable = payableLines(plan);
     const blocked = plan.lines.filter((line) => line.blockedReason);
+    const hasWarnings = payable.some((line) => warningsOf(line));
+    const columns = hasWarnings ? COLUMNS_WITH_WARNINGS : COLUMNS;
 
     const today = new Intl.DateTimeFormat("en-GB", {
       timeZone: PAYROLL_TIMEZONE,
@@ -99,12 +107,12 @@ export const renderPlanPdf = (plan: IPayPlan, totals: PlanTotals): Promise<Buffe
     const drawRow = (cells: string[], options: { header?: boolean; striped?: boolean }) => {
       doc.font(options.header ? "Helvetica-Bold" : "Helvetica").fontSize(9);
       const heights = cells.map((cell, index) =>
-        doc.heightOfString(cell || " ", { width: COLUMNS[index].width - ROW_PADDING * 2 })
+        doc.heightOfString(cell || " ", { width: columns[index].width - ROW_PADDING * 2 })
       );
       const height = Math.max(...heights) + ROW_PADDING * 2;
       if (doc.y + height > bottom()) {
         doc.addPage();
-        if (!options.header) drawRow(COLUMNS.map((c) => c.title), { header: true });
+        if (!options.header) drawRow(columns.map((c) => c.title), { header: true });
         doc.font("Helvetica").fontSize(9);
       }
 
@@ -114,7 +122,7 @@ export const renderPlanPdf = (plan: IPayPlan, totals: PlanTotals): Promise<Buffe
       }
       let x = MARGIN;
       cells.forEach((cell, index) => {
-        const column = COLUMNS[index];
+        const column = columns[index];
         doc
           .fillColor(options.header ? INK : index === 4 ? MUTED : INK)
           .text(cell, x + ROW_PADDING, y + ROW_PADDING, {
@@ -127,15 +135,15 @@ export const renderPlanPdf = (plan: IPayPlan, totals: PlanTotals): Promise<Buffe
       doc.x = MARGIN;
     };
 
-    drawRow(COLUMNS.map((c) => c.title), { header: true });
+    drawRow(columns.map((c) => c.title), { header: true });
     payable.forEach((line, index) => {
       const bank = line.bank
         ? `${line.bank.bank_name}\n${line.bank.account_number}`
         : "";
-      drawRow(
-        [String(index + 1), plain(line.name), plain(bank), amount(line.amountKobo), notesOf(line)],
-        { striped: index % 2 === 1 }
-      );
+      const cells = [String(index + 1), plain(line.name), plain(bank), amount(line.amountKobo)];
+      drawRow(hasWarnings ? [...cells, warningsOf(line)] : cells, {
+        striped: index % 2 === 1,
+      });
     });
 
     if (blocked.length > 0) {
