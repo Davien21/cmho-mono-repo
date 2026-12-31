@@ -5,7 +5,7 @@ import { PayrollChatState } from "./payroll-chat.model";
 const { Schema, model } = mongoose;
 
 /** How long the chat stays open after the last message or tap. */
-const OPEN_FOR_MS = 10 * 60 * 1000;
+const OPEN_FOR_MS = 15 * 60 * 1000;
 const CONFIRM_WITHIN_MS = 5 * 60 * 1000;
 const MAX_WRONG_TRIES = 5;
 // Each block in a row lasts longer, so guessing a few at a time for days gets nowhere.

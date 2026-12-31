@@ -22,7 +22,7 @@ Someone new is asked to tap "Share my number". Telegram sends the bot their own 
 are let in only if it is in `TELEGRAM_ALLOWED_PHONES`. Taking a number off the list locks that
 person out again.
 
-Everyone sets a PIN of 4 to 6 digits on first use. The chat locks after ten quiet minutes and
+Everyone sets a PIN of 4 to 6 digits on first use. The chat locks after fifteen quiet minutes and
 asks for it again; five wrong tries block that person for fifteen minutes, then an hour, then a
 day, until the right PIN is entered. Tries are counted in the database before the PIN is
 compared, so a burst of guesses cannot share one count. The people in

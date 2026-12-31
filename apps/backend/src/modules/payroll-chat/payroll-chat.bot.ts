@@ -447,7 +447,7 @@ class PayrollChatBot {
   }
 
   /**
-   * The chat locks after ten quiet minutes. What arrives while it is locked is held and
+   * The chat locks after fifteen quiet minutes. What arrives while it is locked is held and
    * handled once the PIN is in, so nobody has to send a list twice. A message that is a PIN
    * is deleted from the chat and never reaches the model.
    */
