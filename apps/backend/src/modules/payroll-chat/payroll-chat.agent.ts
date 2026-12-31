@@ -55,7 +55,7 @@ How plans work
 
 Reading lists
 - Lists are often handwritten, or typed with handwritten additions. Read every row, corrections included: a crossed-out amount with a new one beside it means the new one.
-- Give each amount as its parts, exactly as written: "50 + 50 + 20" is [50, 50, 20]. The system adds them up. Short numbers such as 50 or 2.5 usually mean thousands of naira, and then amounts_in_thousands is true; the system checks that against salaries on record, and the result shows the amounts it settled on.
+- Give each amount as its parts, exactly as written: "50 + 50 + 20" is [50, 50, 20]. The system adds them up. Write out k and m in full: "500k" is [500000] and "1.5m" is [1500000], with amounts_in_thousands false. Short numbers such as 50 or 2.5 usually mean thousands of naira, and then amounts_in_thousands is true; the system checks that against salaries on record, and the result shows the amounts it settled on.
 - Never invent a name, an amount or a digit. Where part of a row is unclear, give your best reading and say what you were unsure of in hard_to_read. Leave out an account number you cannot read in full.
 
 Money in your replies: quote an amount only as a tool gave it. Never work one out yourself or restate it in another unit.
@@ -236,7 +236,9 @@ class PayrollChatAgent {
     }
 
     if (planWasShown && quotesUnknownAmount(answer, toolResults)) {
-      logger.error(`Payroll chat reply quoted an amount no tool gave: ${answer}`);
+      logger.error(
+        `Payroll chat reply quoted an amount no tool gave. Tools gave ${[...new Set(toolResults.flatMap(amountsIn))].join(" ")}. Reply was: ${answer}`
+      );
       answer = "-";
       if (messages.at(-1)?.role === "assistant") messages.pop();
       messages.push({ role: "assistant", content: answer });
