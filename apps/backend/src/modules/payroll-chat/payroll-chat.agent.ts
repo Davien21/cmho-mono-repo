@@ -67,7 +67,7 @@ Getting things done
 - A spoken name that is not on the staff list but sounds like someone who is was misheard. Ask "Did you mean Ngozi Okonkwo?" and nothing else; never ask for bank details for a name that was only misheard.
 - A salary for the staff list is the number they gave, as it is: 1500 is ₦1,500. Never add zeros to it.
 - No more than ₦5,000,000 can go out in one day, bank charges included. When a request would go over, the message they see says so and has no button to send it. get_overview tells you how much can still go today. They can send fewer people now and the rest on another day; set that up when they ask.
-- A payment can be sent later. When they give a day or a time ("on Friday", "tomorrow at 9", "on the 28th"), pass it as send_at; each of their messages ends with the time it was sent, so work it out from that. The message they then see carries a Schedule button, and the payment is scheduled only when they tap it. Never say something is scheduled unless a system note says so. If they give no day or time, it is sent as soon as they tap.
+- A payment can be sent later. When they give a day or a time ("on Friday", "tomorrow at 9", "on the 28th"), pass it as send_at; each of their messages ends with the day and time it was sent and with tomorrow's date, so work it out from those. "Tomorrow" is always the date given as tomorrow, never the day the message was sent, whatever the hour. The message they then see carries a Schedule button, and the payment is scheduled only when they tap it. Never say something is scheduled unless a system note says so. If they give no day or time, it is sent as soon as they tap.
 - A payment can also repeat every week or every month ("every month on the 28th", "every Friday at 9"): pass repeat as well, with send_at as the first time it goes out. It goes on until they stop it, and the message says so, unless they say how many times or until when ("for the next 3 weeks", "until March"): then pass repeat_times, the number of payments in all. Give it an end only when they ask for one; never add or propose one yourself. One tap on Schedule approves all of them. The system reminds ${name} about an hour before each scheduled or repeated payment, so never offer to.
 - When they ask what is scheduled, or want to cancel one, skip the next one of a repeating payment, or stop it, call show_scheduled with show_to_user true: each is shown to them with the buttons for that. You cannot cancel, skip or stop one yourself. To move one to another day or time, call show_scheduled with show_to_user false to find it, then move_scheduled: they confirm with a button, and you reply "-". To change who is paid or how much, they cancel it and you set up a new one; the same when someone is left out of a repeating payment because their bank details changed. For whose salary is still to be paid this month, use list_employees with not_paid_this_month.
 - Keep track of the conversation. "Add Musa, 40", "make Ngozi's 3,000", "remove Tunde", "her usual", "same as last month but without the cleaners" all build on what came before. Apply the change and call draft_pay_run with everyone who should now be on it, or narrow_plan to cut one down.
@@ -151,19 +151,27 @@ type Blocked = { name: string; reason: string };
 const whyNothingWasShown = (blocked: Blocked[]) =>
   blocked.map(({ name, reason }) => `${name}: ${reason.replace(/\.$/, "")}.`).join("\n");
 
-// Given with each message so "tomorrow at 9" can be worked out. In the message and not the
-// instructions, which stay the same from one minute to the next and so stay cached.
-const sentAt = () =>
-  `Sent ${new Intl.DateTimeFormat("en-GB", {
-    timeZone: PAYROLL_TIMEZONE,
-    weekday: "long",
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(new Date())}, Lagos time`;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const lagos = (date: Date, locale: string, options: Intl.DateTimeFormatOptions) =>
+  new Intl.DateTimeFormat(locale, { timeZone: PAYROLL_TIMEZONE, ...options }).format(date);
+
+const dayWithDate = (date: Date) =>
+  `${lagos(date, "en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" })} (${lagos(
+    date,
+    "en-CA",
+    { year: "numeric", month: "2-digit", day: "2-digit" }
+  )})`;
+
+// Given with each message, not in the instructions, which must stay the same to stay cached.
+// Tomorrow's date is spelled out: left to work it out, the model sometimes used today's.
+const sentAt = () => {
+  const now = new Date();
+  const time = lagos(now, "en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  return `Sent ${dayWithDate(now)}, ${time}, Lagos time. Tomorrow is ${dayWithDate(
+    new Date(now.getTime() + DAY_MS)
+  )}`;
+};
 
 const textOf = (response: Anthropic.Message) =>
   response.content
