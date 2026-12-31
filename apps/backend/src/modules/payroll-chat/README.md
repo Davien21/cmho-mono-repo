@@ -93,7 +93,7 @@ would start it, and each later part is stored as scheduled with its own "Cancel 
 A request with a day or a time is stored with `sendAt`, and its message carries a Schedule
 button instead of Pay. The tap (by an allowed, unlocked user) is the approval: the plan becomes
 `scheduled` and can be cancelled from its own button until its time. When the time comes
-`claimDue` hands each plan to one server only, and `startScheduled` opens the pay run through
+`claimNextDue` hands each plan to one server only, one plan at a time, and `startScheduled` opens the pay run through
 the same code a Pay tap uses, so the balance, bank details changed since it was shown and
 unfinished payments are all checked again. One that cannot be sent, or is more than six hours
 late, is not sent: the chat is told why and gets it back as an ordinary request with a Pay
@@ -111,6 +111,18 @@ on record, anyone with a payment not finished, and anyone whose bank account on 
 longer the one approved is left out, and the chat is told who and why. Amounts and accounts
 stay as approved. Its buttons are "Skip this one" and "Stop repeating"; "Stop repeating" on the
 message of an earlier payment stops what is left of the series.
+
+A server that stops after claiming a plan and before opening its pay run leaves it `starting`.
+Two minutes later `recoverStalledStarts` puts a plan that was scheduled back to `scheduled`,
+and the next pass sends it: nothing was opened under its pay run key, so this cannot pay twice.
+
+A plan that could not be sent keeps `owedNotSent` until its chat has been told and shown the
+Pay button, so the message is tried again every half minute when Telegram cannot be reached;
+its hour to be paid by hand starts when the message gets through. A reminder that fails is
+unmarked and tried again the same way while there is still time before the payment goes.
+
+The people in `TELEGRAM_ALLOWED_USER_IDS` are told about someone else's scheduled payment when
+it is scheduled, moved, skipped, cancelled or stopped, when it starts, and when it is not sent.
 
 What a scheduled plan is checked for beyond a Pay tap, because nobody is there when it goes:
 

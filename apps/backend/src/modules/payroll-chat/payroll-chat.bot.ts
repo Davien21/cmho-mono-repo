@@ -175,6 +175,13 @@ const FORGOT_PIN_REPLY =
   "No problem. I can't reset it from this chat. Please ask whoever set up this bot for you to reset it, then you can pick a new one.";
 
 const SECOND_TAP_MS = 15_000;
+const TRY_AGAIN_AFTER_MS = 30_000;
+
+const NOT_SENT_PAYABLE_FOR_MS = 60 * 60 * 1000;
+
+// 403: the bot was blocked. 400: Telegram will never take this message. Trying again is no use.
+const willNeverDeliver = (error: unknown) =>
+  [400, 403].includes((error as { status?: number }).status ?? 0);
 
 const LOST_ACCESS = "the person who scheduled it no longer has access";
 // No Telegram user has this id, so a notice to the owners leaves none of them out.
@@ -235,6 +242,9 @@ class PayrollChatBot {
   // second, so it shows as soon as the bank's notice lands.
   private watchCloselyUntil = 0;
   private isWatching = false;
+  // A message that did not get through is tried again, but not on every four-second pass.
+  private tryAgainAt = new Map<string, number>();
+  private saidNotSent = new Set<string>();
 
   get hasAllowedUsers() {
     return allowedUserIds().size > 0 || allowedPhones().size > 0;
@@ -395,9 +405,9 @@ class PayrollChatBot {
   }
 
   /** Tells the people named in TELEGRAM_ALLOWED_USER_IDS about something another person did. */
-  private async tellOwners(words: string, exceptUserId: number) {
+  private async tellOwners(words: string, ...exceptUserIds: number[]) {
     for (const ownerId of allowedUserIds()) {
-      if (ownerId === exceptUserId) continue;
+      if (exceptUserIds.includes(ownerId)) continue;
       await telegramClient.sendMessage(ownerId, words).catch(() => undefined);
     }
   }
@@ -982,12 +992,17 @@ class PayrollChatBot {
         );
         if (stopped) {
           const { plan } = stopped;
-          await this.tellScheduler(
+          const isRepeat = Boolean(plan.repeat) || stopped.earlierWentOut;
+          const when = whenText(plan.sendAt ?? new Date());
+          await this.tellOthers(
             plan,
-            chatId,
-            plan.repeat || stopped.earlierWentOut
+            userId,
+            isRepeat
+              ? `${who} stopped the repeating payment of ${sumAndPeople(plan)}.`
+              : `${who} cancelled the payment of ${sumAndPeople(plan)} scheduled for ${when}.`,
+            isRepeat
               ? `${who} stopped the repeating payment of ${sumAndPeople(plan)} that you scheduled.`
-              : `${who} cancelled the payment of ${sumAndPeople(plan)} that you scheduled for ${whenText(plan.sendAt ?? new Date())}.`
+              : `${who} cancelled the payment of ${sumAndPeople(plan)} that you scheduled for ${when}.`
           );
         }
       } else if (action === "split") {
@@ -1007,10 +1022,13 @@ class PayrollChatBot {
           skipped ? scheduledButtons(skipped.plan) : coming ? scheduledButtons(coming) : undefined
         );
         if (skipped) {
-          await this.tellScheduler(
+          const after = `The one after is on ${whenText(skipped.plan.sendAt ?? new Date())}.`;
+          const what = `${who} skipped the next one of the repeating payment of ${sumAndPeople(skipped.plan)}`;
+          await this.tellOthers(
             skipped.plan,
-            chatId,
-            `${who} skipped the next one of the repeating payment of ${sumAndPeople(skipped.plan)} that you scheduled. The one after is on ${whenText(skipped.plan.sendAt ?? new Date())}.`
+            userId,
+            `${what}. ${after}`,
+            `${what} that you scheduled. ${after}`
           );
         }
       } else if (action === "move") {
@@ -1024,10 +1042,12 @@ class PayrollChatBot {
           moved ? scheduledButtons(moved) : undefined
         );
         if (moved) {
-          await this.tellScheduler(
+          const to = whenText(moved.sendAt ?? new Date());
+          await this.tellOthers(
             moved,
-            chatId,
-            `${who} moved the payment of ${sumAndPeople(moved)} that you scheduled. It will now be sent on ${whenText(moved.sendAt ?? new Date())}.`
+            userId,
+            `${who} moved the scheduled payment of ${sumAndPeople(moved)}. It will now be sent on ${to}.`,
+            `${who} moved the payment of ${sumAndPeople(moved)} that you scheduled. It will now be sent on ${to}.`
           );
         }
       } else if (action === "nomove") {
@@ -1192,10 +1212,16 @@ class PayrollChatBot {
    * again now. One that cannot be sent comes back as an ordinary request with a Pay button.
    */
   private async sendDue() {
-    for (const plan of await payPlanService.claimDue()) {
+    const seen: string[] = [];
+    for (;;) {
+      const plan = await payPlanService.claimNextDue(seen);
+      if (!plan) return;
+      seen.push(String(plan._id));
+
       const when = whenText(plan.sendAt ?? new Date());
       // The tap was the approval, and it stands only while the person who tapped is let in.
-      const mayStillPay = await isAllowed(plan.scheduledBy ?? plan.requestedBy).catch(() => null);
+      const scheduler = plan.scheduledBy ?? plan.requestedBy;
+      const mayStillPay = await isAllowed(scheduler).catch(() => null);
       if (mayStillPay === null) {
         await payPlanService.putBack(plan._id);
         continue;
@@ -1223,20 +1249,37 @@ class PayrollChatBot {
             logger.error(`Scheduled pay plan ${plan._id}: could not say who was left out: ${failure}`)
           );
         }
+        await this.tellOwners(
+          `The payment of ${sumAndPeople(started)} that ${await this.schedulerName(plan).catch(() => "someone")} scheduled for ${when} is being sent now.`,
+          scheduler
+        );
       } catch (error) {
         if (!(error as { isOperational?: boolean }).isOperational) {
           logger.error(`Scheduled pay plan ${plan._id} could not start: ${error}`);
         }
-        await this.sayNotSent(plan, when, error).catch((failure) =>
+        await this.sayNotSent(String(plan._id)).catch((failure) =>
           logger.error(`Scheduled pay plan ${plan._id}: could not say it was not sent: ${failure}`)
         );
       }
     }
   }
 
+  /** Tries again to tell each chat that still has not heard its scheduled payment was not sent. */
+  private async retryNotSent() {
+    for (const plan of await payPlanService.owedNotSent()) {
+      const id = String(plan._id);
+      if (Date.now() < (this.tryAgainAt.get(id) ?? 0)) continue;
+      await this.sayNotSent(id).catch((failure) =>
+        logger.error(`Scheduled pay plan ${id}: still could not say it was not sent: ${failure}`)
+      );
+    }
+  }
+
   /** Says, about an hour ahead, what is about to go out, with the buttons to stop it. */
   private async sendReminders() {
-    for (const claimed of await payPlanService.claimReminders()) {
+    const now = Date.now();
+    const notYet = [...this.tryAgainAt].filter(([, at]) => now < at).map(([id]) => id);
+    for (const claimed of await payPlanService.claimReminders(notYet)) {
       try {
         if (!(await isAllowed(claimed.scheduledBy ?? claimed.requestedBy))) {
           const stopped = await payPlanService.unschedule(String(claimed._id), null);
@@ -1255,35 +1298,81 @@ class PayrollChatBot {
           payPlanService.paidSince(plan),
         ]);
         await this.tell(plan.chatId, renderReminder(plan, totals, paid), scheduledButtons(plan));
+        this.tryAgainAt.delete(String(claimed._id));
       } catch (error) {
         logger.error(`Scheduled pay plan ${claimed._id}: no reminder was sent: ${error}`);
+        // Unmarked, so a later pass tries again while there is still time before it goes out.
+        if (!willNeverDeliver(error)) {
+          this.tryAgainAt.set(String(claimed._id), Date.now() + TRY_AGAIN_AFTER_MS);
+          await payPlanService
+            .update(claimed._id, { reminderSent: false })
+            .catch(() => undefined);
+        }
       }
     }
   }
 
-  private async sayNotSent(plan: IPayPlan, when: string, error: unknown) {
-    const waiting = await payPlanService.findForChat(String(plan._id), plan.chatId);
-    const isShort = /^Insufficient balance/i.test((error as Error).message ?? "");
+  /**
+   * Tells a chat that its scheduled payment was not sent, and shows it again with a Pay
+   * button. The plan keeps the debt until this gets through, so it is said on a later pass
+   * when Telegram cannot be reached now.
+   */
+  private async sayNotSent(planId: string) {
+    const waiting = await payPlanService.findForChat(planId, null);
+    const owed = waiting.owedNotSent;
+    if (!owed) return;
+
+    const when = whenText(owed.due);
+    const error = { message: waiting.failureReason ?? "", isOperational: owed.isOperational };
+    const isShort = /^Insufficient balance/i.test(error.message);
     const shortKobo = isShort
       ? ((await payPlanService.totals(waiting).catch(() => null))?.shortKobo ?? 0)
       : 0;
-    const why = !isShort
-      ? messageOf(error)
-      : shortKobo > 0
-        ? shortfallLine(shortKobo)
-        : "You don't have enough money to make this payment.";
+    const why = (
+      !isShort
+        ? messageOf(error)
+        : shortKobo > 0
+          ? shortfallLine(shortKobo)
+          : "You don't have enough money to make this payment."
+    ).replace(/, so I haven't sent it\.$/, ".");
     // With nobody left to pay, the reason is each person's own.
     const leftOut = payableLines(waiting).length === 0 ? renderLeftOut(waiting) : [];
-    await this.tell(
-      plan.chatId,
-      [
-        escapeHtml(
-          `I couldn't send the payment you scheduled for ${when}, so nothing was sent. ${why.replace(/, so I haven't sent it\.$/, ".")}`
-        ),
-        ...leftOut,
-      ].join("\n")
+
+    try {
+      // Its hour to be paid by hand starts when the chat hears of it, not when it failed.
+      if (waiting.status === PayPlanStatus.DRAFT) {
+        waiting.expiresAt = new Date(Date.now() + NOT_SENT_PAYABLE_FOR_MS);
+        await payPlanService.update(waiting._id, { expiresAt: waiting.expiresAt });
+      }
+      if (!this.saidNotSent.has(planId)) {
+        await this.tell(
+          waiting.chatId,
+          [
+            escapeHtml(
+              `I couldn't send the payment you scheduled for ${when}, so nothing was sent. ${why}`
+            ),
+            ...leftOut,
+          ].join("\n")
+        );
+        this.saidNotSent.add(planId);
+      }
+      await this.actionsFor(waiting.chatId).showPlan(waiting);
+    } catch (failure) {
+      if (!willNeverDeliver(failure)) {
+        this.tryAgainAt.set(planId, Date.now() + TRY_AGAIN_AFTER_MS);
+        throw failure;
+      }
+      logger.error(`Scheduled pay plan ${planId}: "not sent" can never be delivered: ${failure}`);
+    }
+    this.saidNotSent.delete(planId);
+    this.tryAgainAt.delete(planId);
+    await payPlanService.update(waiting._id, { owedNotSent: null });
+
+    const scheduler = waiting.scheduledBy ?? waiting.requestedBy;
+    await this.tellOwners(
+      `The payment of ${sumAndPeople(waiting)} that ${await this.schedulerName(waiting).catch(() => "someone")} scheduled for ${when} was not sent. ${why}`,
+      scheduler
     );
-    await this.actionsFor(plan.chatId).showPlan(waiting);
   }
 
   private async cancel(chatId: number, planId: string, cardMessageId: number) {
@@ -1304,15 +1393,20 @@ class PayrollChatBot {
     return member?.name ?? "someone else";
   }
 
-  /** Tells the person who scheduled a payment what an owner did to it from another chat. */
-  private async tellScheduler(plan: IPayPlan, fromChatId: number, words: string) {
-    if (plan.chatId === fromChatId) return;
+  /**
+   * After someone cancels, skips or moves a scheduled payment: tells the owners, and the
+   * person who scheduled it when that is someone else. Nobody is told twice.
+   */
+  private async tellOthers(plan: IPayPlan, byUserId: number, toOwners: string, toScheduler: string) {
+    const scheduler = plan.scheduledBy ?? plan.requestedBy;
     try {
-      if (!(await isAllowed(plan.scheduledBy ?? plan.requestedBy))) return;
-      await this.tell(plan.chatId, escapeHtml(words));
+      if (plan.chatId !== byUserId && (await isAllowed(scheduler))) {
+        await this.tell(plan.chatId, escapeHtml(toScheduler));
+      }
     } catch (error) {
       logger.error(`Scheduled pay plan ${plan._id}: could not tell who scheduled it: ${error}`);
     }
+    await this.tellOwners(toOwners, byUserId, plan.chatId);
   }
 
   private async whyNotCancelled(planId: string, chatId: number | null, isScheduleButton = false) {
@@ -1401,6 +1495,9 @@ class PayrollChatBot {
       );
       await this.sendReminders().catch((error) =>
         logger.error(`Payroll chat reminders: ${error}`)
+      );
+      await this.retryNotSent().catch((error) =>
+        logger.error(`Payroll chat "not sent" messages: ${error}`)
       );
 
       for (const plan of await payPlanService.recoverStalledStarts()) {

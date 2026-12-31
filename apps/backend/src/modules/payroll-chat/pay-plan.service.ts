@@ -1257,12 +1257,13 @@ class PayPlanService {
    * Scheduled plans due within the hour that have not been announced, each claimed for this
    * caller alone. One scheduled only a little before its time is marked and left out.
    */
-  async claimReminders(): Promise<IPayPlan[]> {
+  async claimReminders(notYet: string[] = []): Promise<IPayPlan[]> {
     const claimed: IPayPlan[] = [];
     for (;;) {
       const now = Date.now();
       const plan = await PayPlan.findOneAndUpdate(
         {
+          _id: { $nin: notYet },
           status: PayPlanStatus.SCHEDULED,
           reminderSent: { $ne: true },
           sendAt: { $gt: new Date(now), $lte: new Date(now + REMIND_BEFORE_MS) },
@@ -1483,21 +1484,23 @@ class PayPlanService {
   }
 
   /**
-   * Scheduled plans whose time has come, each claimed for this caller alone so that two
-   * servers running side by side during a deploy cannot both send one.
+   * The next scheduled plan whose time has come, claimed for this caller alone so that two
+   * servers running side by side during a deploy cannot both send one. One at a time: a
+   * server that stops mid-way leaves the rest scheduled for the server after it.
    */
-  async claimDue(): Promise<IPayPlan[]> {
-    const claimed: IPayPlan[] = [];
-    for (;;) {
-      const plan = await PayPlan.findOneAndUpdate(
-        { status: PayPlanStatus.SCHEDULED, sendAt: { $lte: new Date() } },
-        { $set: { status: PayPlanStatus.STARTING } },
-        { new: true, sort: { sendAt: 1 } }
-      ).lean<IPayPlan>();
-      if (!plan) return claimed;
-      this.starting.add(String(plan._id));
-      claimed.push(plan);
-    }
+  async claimNextDue(except: string[] = []): Promise<IPayPlan | null> {
+    const plan = await PayPlan.findOneAndUpdate(
+      { _id: { $nin: except }, status: PayPlanStatus.SCHEDULED, sendAt: { $lte: new Date() } },
+      { $set: { status: PayPlanStatus.STARTING } },
+      { new: true, sort: { sendAt: 1 } }
+    ).lean<IPayPlan>();
+    if (plan) this.starting.add(String(plan._id));
+    return plan;
+  }
+
+  /** Scheduled plans that were not sent and whose chat has still to be told so. */
+  owedNotSent() {
+    return PayPlan.find({ owedNotSent: { $ne: null } }).lean<IPayPlan[]>();
   }
 
   /**
@@ -1531,6 +1534,11 @@ class PayPlanService {
             repeat: null,
             expiresAt: new Date(Date.now() + PLAN_LIFETIME_MS),
             failureReason: error instanceof Error ? error.message : "Unknown error",
+            // Kept with the plan, so the chat is told even if the first try does not get through.
+            owedNotSent: {
+              due: plan.sendAt ?? new Date(),
+              isOperational: Boolean((error as { isOperational?: boolean }).isOperational),
+            },
           },
         }
       );
@@ -1746,6 +1754,13 @@ class PayPlanService {
           $set: { status: PayPlanStatus.PAYING, transfer: transfer._id },
         });
         payrollService.processPayRunInBackground(transfer._id);
+        continue;
+      }
+
+      // Claimed by a server that stopped before sending it: scheduled again, for the next pass.
+      // Safe to send a second time round, because nothing was opened under its pay run key.
+      if (plan.sendAt && plan.scheduledAt) {
+        await PayPlan.updateOne(stillStarting, { $set: { status: PayPlanStatus.SCHEDULED } });
         continue;
       }
 

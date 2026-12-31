@@ -23,7 +23,8 @@ export const timeParts = (date: Date, length: "long" | "short") => {
     month: length,
     hour: "numeric",
     minute: "2-digit",
-    hour12: true,
+    // Not hour12: with en-GB that counts noon and midnight as 0, so 12:30 read "0:30 pm".
+    hourCycle: "h12",
   }).formatToParts(date);
   const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
   return {

@@ -74,6 +74,8 @@ export interface IPayPlan {
   repeatDay?: number | null;
   /** How many payments the series makes in all. Not set: it repeats until it is stopped. */
   repeatTimes?: number | null;
+  /** Set while the chat has still to be told that this scheduled plan was not sent. */
+  owedNotSent?: { due: Date; isOperational: boolean } | null;
   /** The first plan of a repeating payment, shared by every later one. */
   series?: ObjectId | null;
   occurrence?: number;
@@ -140,6 +142,10 @@ const payPlanSchema = new Schema<IPayPlan>(
     repeat: { type: String, enum: ["weekly", "monthly", null], default: null },
     repeatDay: { type: Number, default: null },
     repeatTimes: { type: Number, default: null },
+    owedNotSent: {
+      type: new Schema({ due: Date, isOperational: Boolean }, { _id: false }),
+      default: null,
+    },
     series: { type: Schema.Types.ObjectId, default: null },
     occurrence: { type: Number, default: 0 },
   },
