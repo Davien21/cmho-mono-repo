@@ -22,8 +22,9 @@ import { Transfer } from "../transfers/transfers.model";
 import { resolveWrittenAmounts } from "./amount-units";
 import { freshBalance } from "./balance";
 import { naira } from "./format";
-import { matchBank, matchEmployee, isSameName, namesOverlap } from "./matching";
+import { matchBank, matchEmployee, isSameName, namesOverlap, nameTokens } from "./matching";
 import {
+  ONE_NAME_ONLY,
   HARD_TO_READ,
   HELD_UNDER,
   LISTED_TWICE,
@@ -339,6 +340,17 @@ class PayPlanService {
         line.email = employee.email || line.email;
         line.onStaffList = !employee.isPayee;
         line.salaryOnRecordKobo = nairaToKobo(employee.salary);
+        // "Grace" finds the only Grace on record, who may not be the Grace that was meant.
+        const [onlyName, ...moreNames] = nameTokens(person.name);
+        if (
+          match.kind === "found" &&
+          match.by === "name" &&
+          onlyName &&
+          moreNames.length === 0 &&
+          nameTokens(employee.name).length > 1
+        ) {
+          line.notes.push(`${ONE_NAME_ONLY}${person.name}`);
+        }
         if (
           match.kind === "found" &&
           match.by === "account" &&

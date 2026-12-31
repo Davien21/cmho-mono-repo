@@ -7,6 +7,7 @@ import {
 import { PAYROLL_TIMEZONE } from "../transactions/transactions.service";
 import { escapeHtml, naira, people } from "./format";
 import {
+  ONE_NAME_ONLY,
   HARD_TO_READ,
   HELD_UNDER,
   isCaution,
@@ -172,6 +173,9 @@ const cautionOf = (line: IPayPlanLine, note: string) => {
   }
   if (note.startsWith(PAID_TODAY) && note.endsWith("today")) {
     return `${name} was already paid ${naira(line.amountKobo)} today. Is this a second payment?`;
+  }
+  if (note.startsWith(ONE_NAME_ONLY)) {
+    return `I only had "${note.slice(ONE_NAME_ONLY.length)}" to go on, and took that to be ${name}. Is that who you mean?`;
   }
   if (note.startsWith(HARD_TO_READ)) {
     return `I wasn't sure about ${name}'s row (${note.slice(HARD_TO_READ.length)}). Is it right?`;
