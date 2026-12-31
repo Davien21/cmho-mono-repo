@@ -47,6 +47,8 @@ export interface IPayPlan {
   lastProgress?: string | null;
   failureReason?: string | null;
   slowNoticeSent?: boolean;
+  /** People new on this plan whom the user has already been asked about adding to staff. */
+  addAsked?: ObjectId[];
   expiresAt: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -99,6 +101,7 @@ const payPlanSchema = new Schema<IPayPlan>(
     lastProgress: { type: String, default: null },
     failureReason: { type: String, default: null },
     slowNoticeSent: { type: Boolean, default: false },
+    addAsked: { type: [Schema.Types.ObjectId], default: [] },
     expiresAt: { type: Date, required: true },
   },
   { timestamps: true }

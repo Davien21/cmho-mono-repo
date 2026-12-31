@@ -29,6 +29,8 @@ export interface IEmployee {
   /** Sandbox and live ids never mix: each key mode has its own connected account. */
   bachs_accounts?: Partial<Record<BachsMode, IEmployeeBachsAccount>>;
   last_paid_on?: Date | null;
+  /** Paid through the chat without being on the staff list. Hidden from staff lists and totals. */
+  isPayee?: boolean;
   isDeleted?: boolean;
   deletedAt?: Date;
 }

@@ -229,13 +229,7 @@ const summarisePlan = (plan: IPayPlan, totals: PlanTotals) => {
     cannot_pay: plan.lines
       .filter((line) => line.blockedReason)
       .map((line) => ({ name: line.listedName, reason: line.blockedReason })),
-    new_people_to_add: payable.filter((l) => l.isNewPerson).map((l) => l.name),
-    salary_on_record_changes: payable
-      .filter(
-        (l) => l.salaryOnRecordKobo !== null && l.salaryOnRecordKobo !== l.amountKobo
-      )
-      .map((l) => l.name),
-    bank_on_record_changes: payable.filter((l) => l.bankChanged).map((l) => l.name),
+    not_on_staff_list: payable.filter((l) => l.isNewPerson).map((l) => l.name),
     amounts: plan.lines.map((l) => `${l.name}: ${naira(l.amountKobo)}`),
     warnings: payable
       .map((l) => ({ name: l.name, notes: l.notes.filter((n) => n.startsWith("⚠️")) }))
@@ -276,7 +270,10 @@ const getOverview = async () => {
 };
 
 const listEmployees = async (args: Args) => {
-  const employees = await Employee.find({ isDeleted: { $ne: true } })
+  const employees = await Employee.find({
+    isDeleted: { $ne: true },
+    isPayee: { $ne: true },
+  })
     .sort({ name: 1 })
     .lean<IEmployee[]>();
   const wanted = args.search ? nameTokens(String(args.search)) : [];

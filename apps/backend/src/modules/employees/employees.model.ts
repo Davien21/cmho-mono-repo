@@ -38,6 +38,7 @@ const employeeSchema = new Schema<IEmployee>(
       sandbox: { type: bachsAccountSchema, default: undefined },
       live: { type: bachsAccountSchema, default: undefined },
     },
+    isPayee: { type: Boolean, default: false },
     isDeleted: { type: Boolean, required: false, default: false },
     deletedAt: { type: Date, required: false, default: null },
   },

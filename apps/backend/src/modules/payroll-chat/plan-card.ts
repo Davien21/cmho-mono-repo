@@ -198,7 +198,7 @@ export const renderResult = (progress: PlanProgress) => {
     rows.push(
       progress.total === 1
         ? `Done. ${naira(only.amountInKobo)} has reached ${escapeHtml(only.employee.name)}.`
-        : `Done. All ${progress.total} have been paid.`
+        : `Done. ${progress.total === 2 ? "Both" : `All ${progress.total}`} have been paid.`
     );
   } else if (progress.paid.length > 0 || progress.total > failures.length) {
     rows.push(`${progress.paid.length} of ${progress.total} have been paid.`);
@@ -290,6 +290,18 @@ export const staffChangeButtons = (change: IStaffChange): InlineKeyboard | undef
     [{ text: "Cancel", callback_data: `staffcancel:${change._id}` }],
   ];
 };
+
+export const renderAddOffer = (names: string[]) =>
+  names.length === 1
+    ? `Would you like to add ${escapeHtml(names[0])} to your staff list?`
+    : `Would you like to add these ${names.length} people to your staff list?\n${names.map(escapeHtml).join("\n")}`;
+
+export const addOfferButtons = (planId: unknown): InlineKeyboard => [
+  [
+    { text: "Yes, add", callback_data: `addstaff:${planId}` },
+    { text: "No", callback_data: `nostaff:${planId}` },
+  ],
+];
 
 export const renderStaffDone = (change: IStaffChange) => {
   const outcome = {

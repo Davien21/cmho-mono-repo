@@ -47,15 +47,17 @@ would silence a production bot that shares the token.
 - Paying goes through `payrollService.startPayRun` unchanged, so its checks still apply:
   balance, unfinished payments, salary limits.
 
-## What a plan changes
+## What paying changes
 
-`payroll.service.ts` pays each employee the salary on their record. So when the plan is paid, an
-amount that differs from the record is saved as that employee's salary first, new people are
-added as employees, and changed bank details replace the old ones. The plan says so on each line
-before the Pay button is tapped.
+`payroll.service.ts` pays each employee the salary on their record. So a one-off amount is
+written to the record just long enough for the pay run to open, then put back: a salary changes
+only when someone asks for that.
 
-People added from a list get a placeholder email (`payroll+<id>@cmho.xyz`) when the list has
-none, because Bachs needs one to open a staff account.
+Someone who is not on the staff list is paid through a record marked `isPayee`, which staff lists
+and totals leave out. When their payment lands the bot asks whether to add them to the staff
+list. A different bank account for someone on record replaces the one on record, with a warning
+on the card. People paid from a list get a placeholder email (`payroll+<id>@cmho.xyz`) when none
+is given, because Bachs needs one to open an account.
 
 ## Files
 

@@ -22,7 +22,7 @@ import {
 const { Types } = mongoose;
 
 const CHANGE_LIFETIME_MS = 60 * 60 * 1000;
-const DEFAULT_POSITION = "Staff";
+const STAFF_POSITION = "Staff";
 
 export interface StaffChangeRequest {
   action: StaffAction;
@@ -70,10 +70,18 @@ class StaffChangeService {
     }
 
     if (request.action === "add") {
-      if (match.kind === "found") {
-        return block(`Already on the staff list as ${match.employee.name}`);
+      const known = match.kind === "found" ? match.employee : null;
+      if (known && !known.isPayee) {
+        return block(`Already on the staff list as ${known.name}`);
       }
-      if (request.salary === undefined) return block("No salary given");
+      if (known) {
+        // Someone paid before as an outsider keeps their record and joins the staff list.
+        item.employee = known._id;
+        item.name = known.name;
+        item.set.position = STAFF_POSITION;
+      } else if (request.salary === undefined) {
+        return block("No salary given");
+      }
     } else {
       if (match.kind !== "found") return block("Not on the staff list");
       item.employee = match.employee._id;
@@ -207,11 +215,16 @@ class StaffChangeService {
     }
 
     for (const item of readyItems(change)) {
-      if (item.action === "add") {
+      if (item.action === "add" && item.employee) {
+        await Employee.updateOne(
+          { _id: item.employee },
+          { $set: { ...item.set, isPayee: false } }
+        );
+      } else if (item.action === "add") {
         await Employee.create({
           name: item.set.name ?? item.name,
           email: item.set.email ?? null,
-          position: item.set.position ?? DEFAULT_POSITION,
+          position: item.set.position ?? STAFF_POSITION,
           salary: item.set.salary,
           bank: item.set.bank ?? null,
         });

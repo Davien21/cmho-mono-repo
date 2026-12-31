@@ -17,9 +17,11 @@ import pinService, { PIN_PATTERN, PinStatus } from "./pin.service";
 import staffChangeService from "./staff-change.service";
 import { renderPlanPdf } from "./plan-pdf";
 import {
+  addOfferButtons,
   LONG_PLAN,
   planButtons,
   progressOf,
+  renderAddOffer,
   renderPlan,
   renderPlanSummary,
   renderProgress,
@@ -509,7 +511,21 @@ class PayrollChatBot {
       else if (action === "retry") await this.retry(chatId, id, message.message_id);
       else if (action === "return") await this.returnMoney(chatId, id, message.message_id);
       else if (action === "staff") await this.applyStaffChange(chatId, id, message.message_id);
-      else if (action === "staffcancel") {
+      else if (action === "addstaff") {
+        const names = await payPlanService.addNewPeopleToStaff(id, chatId);
+        await telegramClient.removeButtons(chatId, message.message_id);
+        await telegramClient.sendMessage(
+          chatId,
+          names.length === 1
+            ? `Done. ${names[0]} has been added.`
+            : names.length > 1
+              ? `Done. ${names.length} people have been added.`
+              : "They are already on your staff list."
+        );
+      } else if (action === "nostaff") {
+        await telegramClient.removeButtons(chatId, message.message_id);
+        await telegramClient.sendMessage(chatId, "Okay.");
+      } else if (action === "staffcancel") {
         const wasWaiting = await staffChangeService.cancel(id, chatId);
         await telegramClient.removeButtons(chatId, message.message_id);
         await telegramClient.sendMessage(
@@ -681,6 +697,18 @@ class PayrollChatBot {
       html: true,
       buttons: resultButtons(progress),
     });
+
+    const newPeople = await payPlanService.newPeopleToOffer(
+      plan,
+      progress.paid.map((tx) => String(tx.employee._id))
+    );
+    if (newPeople.length > 0) {
+      await telegramClient.sendMessage(
+        plan.chatId,
+        renderAddOffer(newPeople.map((person) => person.name)),
+        { html: true, buttons: addOfferButtons(plan._id) }
+      );
+    }
   }
 
   /** Tells everyone in the chat when money arrives in the balance. */

@@ -7,7 +7,7 @@ class EmployeeService {
   async getEmployeeStats() {
     const result = await Employee.aggregate([
       {
-        $match: { isDeleted: { $ne: true } },
+        $match: { isDeleted: { $ne: true }, isPayee: { $ne: true } },
       },
       {
         $group: {
@@ -39,7 +39,7 @@ class EmployeeService {
   }) {
     const skip = (page - 1) * limit;
 
-    return Employee.find({ isDeleted: { $ne: true } })
+    return Employee.find({ isDeleted: { $ne: true }, isPayee: { $ne: true } })
       .sort({ _id: sort })
       .limit(limit)
       .skip(skip);

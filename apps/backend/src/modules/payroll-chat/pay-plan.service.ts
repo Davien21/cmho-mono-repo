@@ -33,7 +33,8 @@ const { Types } = mongoose;
 
 const PLAN_LIFETIME_MS = 60 * 60 * 1000;
 const STALE_START_MS = 2 * 60 * 1000;
-const DEFAULT_POSITION = "Staff";
+const PAYEE_POSITION = "Payee";
+const STAFF_POSITION = "Staff";
 
 export interface ChatContext {
   chatId: number;
@@ -305,6 +306,11 @@ class PayPlanService {
         } else {
           line.bank = resolved.bank;
           line.bankChanged = Boolean(employee?.bank);
+          if (line.bankChanged) {
+            line.notes.push(
+              "⚠️ A different account from the one on record, which will be replaced"
+            );
+          }
           if (!person.name && !employee) {
             line.name = resolved.bank.account_name;
           } else if (!namesOverlap(resolved.bank.account_name, line.name)) {
@@ -482,13 +488,15 @@ class PayPlanService {
 
       if (!line.employee) {
         const _id = new Types.ObjectId();
+        // Paid as an outsider: the pay run needs a record, the staff list does not get one.
         await Employee.create({
           _id,
           name: line.name,
           email: line.email || placeholderEmail(_id),
-          position: DEFAULT_POSITION,
+          position: PAYEE_POSITION,
           salary,
           bank: line.bank,
+          isPayee: true,
         });
         // Saved straight away so a second tap after a crash cannot add the person twice.
         await PayPlan.updateOne(
@@ -505,7 +513,7 @@ class PayPlanService {
       }).lean<IEmployee>();
       if (!employee) {
         throw new BadRequestError(
-          `${line.name} is no longer on the employee list. Ask for the plan again.`
+          `${line.name} is no longer on record. Please send the details again.`
         );
       }
 
@@ -560,11 +568,16 @@ class PayPlanService {
       }
 
       const employeeIds = await this.saveRecords(plan);
-      const { transfer } = await payrollService.startPayRun({
-        employeeIds,
-        payRunKey: plan.payRunKey,
-        type: employeeIds.length === 1 ? ETransferType.SINGLE : ETransferType.BULK,
-      });
+      let transfer;
+      try {
+        ({ transfer } = await payrollService.startPayRun({
+          employeeIds,
+          payRunKey: plan.payRunKey,
+          type: employeeIds.length === 1 ? ETransferType.SINGLE : ETransferType.BULK,
+        }));
+      } finally {
+        await this.restoreSalaries(plan);
+      }
 
       const started = await PayPlan.findOneAndUpdate(
         { _id: plan._id },
@@ -586,6 +599,64 @@ class PayPlanService {
     }
   }
 
+  /**
+   * A pay run pays the salary on record, so a one-off amount is written there just long enough
+   * for the run to open. Once it has, each payment carries its own amount and the record goes
+   * back to what it was, unless someone changed it in between.
+   */
+  private async restoreSalaries(plan: IPayPlan) {
+    for (const line of plan.lines) {
+      const wasChanged =
+        line.employee &&
+        !line.isNewPerson &&
+        line.salaryOnRecordKobo !== null &&
+        line.salaryOnRecordKobo !== line.amountKobo;
+      if (!wasChanged) continue;
+      await Employee.updateOne(
+        { _id: line.employee, isPayee: { $ne: true }, salary: koboToNaira(line.amountKobo) },
+        { $set: { salary: koboToNaira(line.salaryOnRecordKobo!) } }
+      );
+    }
+  }
+
+  /** People first paid through this plan, not on the staff list, whose payment landed. */
+  async newPeopleToOffer(plan: IPayPlan, paidEmployeeIds: string[]) {
+    const asked = new Set((plan.addAsked ?? []).map(String));
+    const ids = plan.lines
+      .filter((line) => line.isNewPerson && line.employee)
+      .map((line) => String(line.employee))
+      .filter((id) => paidEmployeeIds.includes(id) && !asked.has(id));
+    if (ids.length === 0) return [];
+
+    const people = await Employee.find({
+      _id: { $in: ids },
+      isPayee: true,
+      isDeleted: { $ne: true },
+    })
+      .select("name")
+      .lean<IEmployee[]>();
+    await PayPlan.updateOne({ _id: plan._id }, { $addToSet: { addAsked: { $each: ids } } });
+    return people;
+  }
+
+  /** Puts the people a plan asked about onto the staff list. Returns their names. */
+  async addNewPeopleToStaff(planId: string, chatId: number) {
+    const plan = await this.findForChat(planId, chatId);
+    const ids = (plan.addAsked ?? []).map(String);
+    const people = await Employee.find({
+      _id: { $in: ids },
+      isPayee: true,
+      isDeleted: { $ne: true },
+    })
+      .select("name")
+      .lean<IEmployee[]>();
+    await Employee.updateMany(
+      { _id: { $in: people.map((person) => person._id) } },
+      { $set: { isPayee: false, position: STAFF_POSITION } }
+    );
+    return people.map((person) => person.name);
+  }
+
   /** Plans that were starting when the server stopped: carry on, or mark as not started. */
   async recoverStalledStarts(): Promise<IPayPlan[]> {
     const stalled = await PayPlan.find({
@@ -595,6 +666,7 @@ class PayPlanService {
     const notStarted: IPayPlan[] = [];
 
     for (const plan of stalled) {
+      await this.restoreSalaries(plan);
       const transfer = await Transfer.findOne({ payRunKey: plan.payRunKey }).lean();
       if (transfer) {
         await PayPlan.updateOne(
