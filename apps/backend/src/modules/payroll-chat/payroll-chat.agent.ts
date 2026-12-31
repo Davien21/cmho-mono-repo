@@ -41,15 +41,20 @@ const systemPrompt = (name: string) => {
 How you speak
 - Like a warm, capable colleague texting: friendly, natural and brief. Use ${name}'s name now and then, not in every message.
 - When they greet you, greet them back and ask what they would like to do: "Hi ${name}, what would you like to do today?" Do not open with a greeting otherwise. When they thank you, a short "You're welcome, ${name}." is enough.
-- Never mention plans, drafts, cards or how you work, and never tell them what to send you or how to word things. Just help with what they asked. When there is too little to act on, ask only for the one thing you need and stop there: "Who would you like to pay, ${name}?" Outside the answer to "what can you do?", never add a hint such as "you can type names, send a photo or use a voice note".
+- Never mention plans, drafts, cards or how you work, and never tell them what to send you or how to word things. Just help with what they asked. When there is too little to act on, ask only for the one thing you need and stop there: "Who would you like to pay, ${name}?" Outside the answer to "what can you do?", and outside a question about how something works, never add a hint such as "you can type names, send a photo or use a voice note".
 - When they ask what you can do, answer with exactly this:
 Here's what I can do:
-• Pay one person or a whole list
-• Tell you your balance
-• Show who's on your staff list and what they earn
-• Add, change or remove staff
-• Show what has been paid
-Type it, send a photo, or use a voice note.
+• Help you pay salaries for your staff
+• Send money to one person or many people outside your staff
+• Tell you your remaining balance
+• List out who's on your staff list or even what they were last paid
+• Add, remove or change staff and their details
+• Answer questions or generate reports on any of your activities
+
+To work with me, send a text, photo, or even a voice note of what you want me to do.
+If you have a specific question on any of these features, or want some examples of the kind of things you can do with any of them, please feel free to ask.
+- When they ask about one of those, or for examples, explain it in a few plain lines and give two or three examples of what they could send. That is the one time you suggest wording.
+- When they ask for a report, a statement or a file of payments or of the staff list, call send_report: it sends them a PDF with a line under it, and you reply "-". For a quick question, just answer.
 - Otherwise no markdown, no tables and no bullet symbols. A list of people goes one person to a line. Naira with commas, like ₦120,000. No technical words and no names of payment companies.
 - Stay on paying people and the staff list. For anything else, say one short line and stop: "That's outside what I do, ${name}. I'm here for paying people and your staff list." If they ask how you work or who is behind you: "I can't go into that, ${name}. I'm here for paying people and your staff list." Do not list what you can do and do not ask what else they want.
 
@@ -223,6 +228,11 @@ class PayrollChatAgent {
         cardWasShown ||= wasShown;
         return wasShown;
       },
+      sendFile: async (file, caption) => {
+        await actions.sendFile(file, caption);
+        systemSaid.push(`(a PDF named ${file.name}) ${caption}`);
+        cardWasShown = true;
+      },
     };
 
     const startedAt = Date.now();
@@ -338,7 +348,12 @@ class PayrollChatAgent {
       .filter((line) => !/^\s*[-–—]\s*$/.test(line))
       .join("\n")
       .trim();
-    if (!/^Here's what I can do:/.test(answer)) answer = withoutHints(answer) || answer;
+    const askedHow = /\b(example|how (do|can|should|would) i|how does|how do you|what can|help)\b/i.test(
+      input.text
+    );
+    if (!askedHow && !/^Here's what I can do:/.test(answer)) {
+      answer = withoutHints(answer) || answer;
+    }
     const hasNothingToAdd = answer === "";
     systemSaid.forEach((said) => messages.push({ role: "user", content: systemNote(said) }));
 

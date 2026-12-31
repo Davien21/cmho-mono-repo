@@ -100,6 +100,7 @@ finished payment logs its stages (`Pay plan … salaries`).
 | `plan-card.ts`            | The text and buttons of plan, staff and result messages.        |
 | `plan-pdf.ts`             | The PDF table sent for plans of more than five people.          |
 | `notes.ts`                | How the warnings under a person begin, shared by the two above. |
+| `report-pdf.ts`           | The PDF sent for a report of payments or of the staff list.     |
 | `staff-change.service.ts` | Adding, changing and removing staff, applied on a Confirm tap.  |
 | `voice.ts`                | Writing down voice notes.                                       |
 | `balance.ts`              | The balance, asked for early and reused within one reply.       |

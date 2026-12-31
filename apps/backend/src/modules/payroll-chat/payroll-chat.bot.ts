@@ -739,6 +739,14 @@ class PayrollChatBot {
         }
         return true;
       },
+      sendFile: async (file, caption) => {
+        await telegramClient.sendDocument(
+          chatId,
+          { ...file, mimeType: "application/pdf" },
+          escapeHtml(caption),
+          { html: true }
+        );
+      },
     };
   }
 

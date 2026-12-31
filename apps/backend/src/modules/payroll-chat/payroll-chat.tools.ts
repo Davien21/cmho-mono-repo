@@ -7,6 +7,7 @@ import { IEmployee } from "../employees/employees.types";
 import { Transaction } from "../transactions/transactions.model";
 import transactionsService, {
   monthRange,
+  PAYROLL_TIMEZONE,
 } from "../transactions/transactions.service";
 import {
   FundsLocation,
@@ -23,7 +24,8 @@ import payPlanService, {
   monthOf,
   PlanTotals,
 } from "./pay-plan.service";
-import { naira } from "./format";
+import { naira, people } from "./format";
+import { Report, renderReportPdf } from "./report-pdf";
 import { IStaffChange, readyItems } from "./staff-change.model";
 import staffChangeService, { StaffChangeRequest } from "./staff-change.service";
 
@@ -41,6 +43,8 @@ export interface ChatActions {
    * none of them can be made, and so nothing was shown.
    */
   showStaffChange(change: IStaffChange, replacedCards: number[]): Promise<boolean>;
+  /** Sends the user a file, such as a report, with a line of text under it. */
+  sendFile(file: { name: string; data: Buffer }, caption: string): Promise<void>;
 }
 
 type Args = Record<string, any>;
@@ -67,7 +71,7 @@ export const tools: Anthropic.Tool[] = [
   {
     name: "list_employees",
     description:
-      "The staff list with position, salary, bank and when each person was last paid, plus the count and the total of their salaries. Filter by part of a name, by salary range, or to those with no bank details. Use it for any question about who is on staff or what they earn.",
+      "The staff list with position, salary, bank and when each person was last paid, plus the count and the total of their salaries. Filter by part of a name, by salary range, to those with no bank details, or to those who have not been paid yet this month. Use it for any question about who is on staff, what they earn, or whose salary is still to be paid.",
     input_schema: {
       type: "object",
       properties: {
@@ -75,6 +79,10 @@ export const tools: Anthropic.Tool[] = [
         min_salary: { type: "number", description: "In naira, inclusive." },
         max_salary: { type: "number", description: "In naira, inclusive." },
         without_bank_details: { type: "boolean" },
+        not_paid_this_month: {
+          type: "boolean",
+          description: "Only staff with no payment sent or on its way this month.",
+        },
       },
     },
   },
@@ -85,6 +93,22 @@ export const tools: Anthropic.Tool[] = [
     input_schema: {
       type: "object",
       properties: { month: MONTH, employee_name: { type: "string" } },
+    },
+  },
+  {
+    name: "send_report",
+    description:
+      "Sends the user a PDF report. `payments` lists payments with their results for a month, for a range of dates, or for one person. With only a name it covers everything ever paid to them, so give no dates then; with nothing at all it covers this month. `staff` lists the staff with position, salary, bank and when each was last paid. Use it when they ask for a report, a statement or a file. For a quick question, answer from get_payments or list_employees instead.",
+    input_schema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["payments", "staff"] },
+        month: MONTH,
+        from: { type: "string", description: "First day, as YYYY-MM-DD." },
+        to: { type: "string", description: "Last day, as YYYY-MM-DD." },
+        employee_name: { type: "string" },
+      },
+      required: ["kind"],
     },
   },
   {
@@ -307,15 +331,22 @@ const getOverview = async () => {
   };
 };
 
-const listEmployees = async (args: Args) => {
-  const employees = await Employee.find({
-    isDeleted: { $ne: true },
-    isPayee: { $ne: true },
-  })
-    .sort({ name: 1 })
-    .lean<IEmployee[]>();
+const staffMatching = async (args: Args) => {
+  const [employees, paidThisMonth] = await Promise.all([
+    Employee.find({ isDeleted: { $ne: true }, isPayee: { $ne: true } })
+      .sort({ name: 1 })
+      .lean<IEmployee[]>(),
+    args.not_paid_this_month
+      ? Transaction.distinct("employee", {
+          createdAt: monthRange(monthOf(new Date())),
+          status: { $in: [TransactionStatus.SUCCESS, TransactionStatus.PENDING] },
+        })
+      : [],
+  ]);
+  const paidIds = new Set(paidThisMonth.map(String));
   const wanted = args.search ? nameTokens(String(args.search)) : [];
-  const matches = employees.filter((employee) => {
+  return employees.filter((employee) => {
+    if (paidIds.has(String(employee._id))) return false;
     const tokens = nameTokens(`${employee.name} ${employee.position}`);
     if (!wanted.every((word) => tokens.some((token) => token.startsWith(word)))) {
       return false;
@@ -325,6 +356,10 @@ const listEmployees = async (args: Args) => {
     if (args.without_bank_details && employee.bank) return false;
     return true;
   });
+};
+
+const listEmployees = async (args: Args) => {
+  const matches = await staffMatching(args);
 
   return {
     count: matches.length,
@@ -345,24 +380,28 @@ const listEmployees = async (args: Args) => {
   };
 };
 
+const personNamed = async (name: string) => {
+  const everyone = await Employee.find().lean<IEmployee[]>();
+  const match = matchEmployee(name, undefined, everyone);
+  if (match.kind === "none") throw new BadRequestError("Nobody by that name was found");
+  if (match.kind === "unclear") {
+    const names = match.candidates.map((e) => e.name).join(", ");
+    throw new BadRequestError(`More than one person matches: ${names}`);
+  }
+  return match.employee;
+};
+
+const monthFilter = (month: unknown) => {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(month))) {
+    throw new BadRequestError("Month must look like 2026-11");
+  }
+  return monthRange(String(month));
+};
+
 const getPayments = async ({ month, employee_name }: Args) => {
   const filter: Record<string, unknown> = {};
-  if (month) {
-    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(month))) {
-      throw new BadRequestError("Month must look like 2026-11");
-    }
-    filter.createdAt = monthRange(month);
-  }
-  if (employee_name) {
-    const everyone = await Employee.find().lean<IEmployee[]>();
-    const match = matchEmployee(String(employee_name), undefined, everyone);
-    if (match.kind === "none") throw new BadRequestError("Nobody by that name was found");
-    if (match.kind === "unclear") {
-      const names = match.candidates.map((e) => e.name).join(", ");
-      throw new BadRequestError(`More than one person matches: ${names}`);
-    }
-    filter.employee = match.employee._id;
-  }
+  if (month) filter.createdAt = monthFilter(month);
+  if (employee_name) filter.employee = (await personNamed(String(employee_name)))._id;
   if (!month && !employee_name) {
     throw new BadRequestError("Give a month, a name, or both");
   }
@@ -384,6 +423,146 @@ const getPayments = async ({ month, employee_name }: Args) => {
       result: describeState(tx),
     })),
   };
+};
+
+const LAGOS_UTC_OFFSET_HOURS = 1;
+const MAX_REPORT_ROWS = 2000;
+
+const dayStart = (day: unknown, daysLater = 0) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(day))) {
+    throw new BadRequestError("A date must look like 2026-11-30");
+  }
+  const [year, month, date] = String(day).split("-").map(Number);
+  return new Date(Date.UTC(year, month - 1, date + daysLater, -LAGOS_UTC_OFFSET_HOURS));
+};
+
+const dayOf = (date: Date) =>
+  new Intl.DateTimeFormat("en-GB", {
+    timeZone: PAYROLL_TIMEZONE,
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  }).format(date);
+
+const monthName = (month: string) =>
+  new Intl.DateTimeFormat("en-GB", { month: "long", year: "numeric", timeZone: "UTC" }).format(
+    new Date(`${month}-15T00:00:00Z`)
+  );
+
+const reportResult = (tx: ITransaction) => {
+  if (tx.status === TransactionStatus.SUCCESS) return "Paid";
+  if (tx.status === TransactionStatus.PENDING) return "On its way";
+  if (tx.status === TransactionStatus.REVERSED) return "Returned to the balance";
+  return tx.fundsLocation === FundsLocation.EMPLOYEE_BALANCE
+    ? "Failed, waiting for Try again or Cancel"
+    : "Failed, nothing left the balance";
+};
+
+type ReportFile = { name: string; caption: string; report: Report };
+
+const startOfSentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+const paymentsReport = async (args: Args): Promise<ReportFile> => {
+  const filter: Record<string, unknown> = {};
+  const person = args.employee_name ? await personNamed(String(args.employee_name)) : null;
+  if (person) filter.employee = person._id;
+
+  let period: string;
+  let slug: string;
+  if (args.from || args.to) {
+    const from = args.from ?? args.to;
+    const to = args.to ?? args.from;
+    filter.createdAt = { $gte: dayStart(from), $lt: dayStart(to, 1) };
+    period =
+      from === to ? dayOf(dayStart(from)) : `${dayOf(dayStart(from))} to ${dayOf(dayStart(to))}`;
+    slug = from === to ? String(from) : `${from}-to-${to}`;
+  } else if (args.month || !person) {
+    const month = String(args.month ?? monthOf(new Date()));
+    filter.createdAt = monthFilter(month);
+    period = monthName(month);
+    slug = month;
+  } else {
+    period = "all so far";
+    slug = "all";
+  }
+
+  const transactions = await Transaction.find(filter)
+    .sort({ _id: 1 })
+    .limit(MAX_REPORT_ROWS)
+    .populate("employee")
+    .lean<(ITransaction & { createdAt: Date })[]>();
+  const withStatus = (status: TransactionStatus) =>
+    transactions.filter((tx) => tx.status === status);
+  const paid = withStatus(TransactionStatus.SUCCESS);
+  const paidKobo = paid.reduce((sum, tx) => sum + tx.amountInKobo, 0);
+  const heading = person ? `Payments to ${person.name}, ${period}` : `Payments, ${period}`;
+
+  return {
+    name: `payments-${slug}.pdf`,
+    caption: `${heading}: ${paid.length} paid, ${naira(paidKobo)} in all.`,
+    report: {
+      title: person ? `Payments to ${person.name}` : "Payments",
+      subtitle: startOfSentence(period),
+      summary: [
+        ["Paid", `${naira(paidKobo)} in ${paid.length} ${paid.length === 1 ? "payment" : "payments"}`],
+        ["On their way", String(withStatus(TransactionStatus.PENDING).length)],
+        ["Failed", String(withStatus(TransactionStatus.FAILED).length)],
+        ["Returned", String(withStatus(TransactionStatus.REVERSED).length)],
+      ],
+      columns: [
+        { title: "Date", share: 16 },
+        { title: "Name", share: 34 },
+        { title: "Amount", share: 18, align: "right" },
+        { title: "Result", share: 32 },
+      ],
+      rows: transactions.map((tx) => [
+        dayOf(tx.createdAt),
+        employeeName(tx),
+        naira(tx.amountInKobo),
+        reportResult(tx),
+      ]),
+    },
+  };
+};
+
+const staffReport = async (): Promise<ReportFile> => {
+  const staff = await staffMatching({});
+  const totalKobo = toKobo(staff.reduce((sum, employee) => sum + employee.salary, 0));
+  return {
+    name: "staff-list.pdf",
+    caption: `Your staff list: ${people(staff.length)}, ${naira(totalKobo)} a month in salaries.`,
+    report: {
+      title: "Staff list",
+      subtitle: people(staff.length),
+      summary: [
+        ["Staff", String(staff.length)],
+        ["Salaries a month", naira(totalKobo)],
+      ],
+      columns: [
+        { title: "Name", share: 28 },
+        { title: "Position", share: 20 },
+        { title: "Salary", share: 14, align: "right" },
+        { title: "Bank", share: 24 },
+        { title: "Last paid", share: 14 },
+      ],
+      rows: staff.map((employee) => [
+        employee.name,
+        employee.position,
+        naira(toKobo(employee.salary)),
+        employee.bank
+          ? `${employee.bank.bank_name} ••${employee.bank.account_number.slice(-4)}`
+          : "No bank details",
+        employee.last_paid_on ? dayOf(employee.last_paid_on) : "Never",
+      ]),
+    },
+  };
+};
+
+const sendReport = async (args: Args, actions: ChatActions) => {
+  const { name, caption, report } =
+    args.kind === "staff" ? await staffReport() : await paymentsReport(args);
+  await actions.sendFile({ name, data: await renderReportPdf(report) }, caption);
+  return { sent_to_user: true, said_under_the_file: caption, rows: report.rows.length };
 };
 
 const proposeStaffChanges = async (
@@ -543,6 +722,8 @@ export const runTool = async (
       return listEmployees(args);
     case "get_payments":
       return getPayments(args);
+    case "send_report":
+      return sendReport(args, actions);
     case "propose_staff_changes":
       return proposeStaffChanges(args, context, actions);
     case "check_account": {
