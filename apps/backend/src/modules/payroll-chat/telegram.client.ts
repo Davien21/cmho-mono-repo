@@ -70,8 +70,9 @@ class TelegramClient {
       return response.data.result;
     } catch (error) {
       // The request URL holds the bot token, so the original error is never passed on.
-      const response = (error as AxiosError<{ description?: string }>).response;
-      const detail = response?.data?.description ?? (error as Error).message;
+      const { response, message, code } = error as AxiosError<{ description?: string }>;
+      // A connection that never opens can arrive with no message at all.
+      const detail = response?.data?.description ?? (message || code || "no connection");
       const failure = new Error(`Telegram ${method} failed: ${detail}`) as Error & {
         status?: number;
       };

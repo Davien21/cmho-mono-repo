@@ -11,6 +11,8 @@ const POLL_RETRY_MS = 5000;
 // The server this one replaces is given time to finish what it was answering, then what it
 // left is picked up. The second pass catches anything it took in while shutting down.
 const RESUME_INBOX_AFTER_MS = [20_000, 120_000];
+const WEBHOOK_RETRY_MS = [5_000, 15_000, 60_000];
+const WEBHOOK_RETRY_MAX_MS = 5 * 60_000;
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -35,6 +37,28 @@ const pollForUpdates = async () => {
   }
 };
 
+// Telegram keeps the last address it was given, so a failure here only matters when the
+// address or the secret has changed. A refusal will not get better by asking again.
+export const registerWebhook = async (url: string, secret: string) => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await telegramClient.setWebhook(url, secret);
+      logger.info("Payroll chat is on");
+      return;
+    } catch (error) {
+      const { message, status } = error as Error & { status?: number };
+      const refused = status !== undefined && status >= 400 && status < 500 && status !== 429;
+      if (refused) {
+        logger.error(`Payroll chat webhook: ${message}`);
+        return;
+      }
+      const delay = WEBHOOK_RETRY_MS[attempt] ?? WEBHOOK_RETRY_MAX_MS;
+      logger.error(`Payroll chat webhook: ${message} (trying again in ${delay / 1000}s)`);
+      await wait(delay);
+    }
+  }
+};
+
 export function startPayrollChat() {
   if (!telegramClient.isConfigured) {
     logger.info("Payroll chat is off (TELEGRAM_BOT_TOKEN is not set)");
@@ -53,13 +77,10 @@ export function startPayrollChat() {
       logger.error("Payroll chat is off (TELEGRAM_WEBHOOK_SECRET is not set)");
       return;
     }
-    telegramClient
-      .setWebhook(
-        `https://api.${env.APP_NAME}.xyz/api/v1/webhooks/telegram`,
-        env.TELEGRAM_WEBHOOK_SECRET
-      )
-      .then(() => logger.info("Payroll chat is on"))
-      .catch((error) => logger.error(`Payroll chat webhook: ${error.message}`));
+    void registerWebhook(
+      `https://api.${env.APP_NAME}.xyz/api/v1/webhooks/telegram`,
+      env.TELEGRAM_WEBHOOK_SECRET
+    );
   } else {
     pollForUpdates().catch((error) =>
       logger.error(`Payroll chat stopped: ${(error as Error).message}`)
