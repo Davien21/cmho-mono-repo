@@ -57,6 +57,7 @@ import telegramClient, {
 // enough to catch one message that Telegram split in two.
 const GATHER_FILES_MS = 1200;
 const GATHER_MS = 500;
+const STILL_ARRIVING_MS = 50;
 export const PLAN_WATCH_MS = 4000;
 export const CLOSE_WATCH_MS = 1000;
 const CLOSE_WATCH_FOR_MS = 2 * 60 * 1000;
@@ -202,6 +203,7 @@ class PayrollChatBot {
   // The salary question still showing its buttons in each chat, so they can be taken away
   // when it is answered in words instead.
   private salaryOffers = new Map<number, { messageId: number; employeeIds: string[] }>();
+  private arrivedAt = new WeakMap<TelegramMessage, number>();
   private lastResultCheckAt = 0;
   private lastWatchAt = 0;
   // While a payment started or moved in the last two minutes, its result is looked for every
@@ -219,6 +221,7 @@ class PayrollChatBot {
    */
   async receive(update: TelegramUpdate) {
     const message = update.message;
+    if (message) this.arrivedAt.set(message, Date.now());
     if (message?.chat.type === "private" && message.from?.id) {
       const chatId = message.chat.id;
       // What looks like a PIN is never written down anywhere.
@@ -390,7 +393,7 @@ class PayrollChatBot {
           { upsert: true }
         );
         logger.info(`Payroll chat let in Telegram user ${userId} by phone`);
-        await this.tellOwners(
+        void this.tellOwners(
           `${nameOf(message)} (number ending ${phone.slice(-4)}) now has access to this payroll chat.`,
           userId
         );
@@ -444,7 +447,7 @@ class PayrollChatBot {
     isAfterRestart = false
   ) {
     const chatId = message.chat.id;
-    const status = await pinService.status(userId);
+    const { status, wasAsked } = await pinService.look(userId);
     const text = (message.text ?? "").trim();
     const pin = PIN_PATTERN.test(text) ? text : null;
     const forget = () => telegramClient.deleteMessage(chatId, message.message_id);
@@ -508,7 +511,7 @@ class PayrollChatBot {
       return false;
     }
 
-    const check = await pinService.verify(userId, pin);
+    const check = await pinService.verify(userId, pin, wasAsked);
     // A number sent before the chat had asked for the PIN is an amount, not a guess.
     if (check.result === "not_a_try") {
       hold();
@@ -567,20 +570,29 @@ class PayrollChatBot {
       void askForBalance();
       void banksService.getNigerianBanks().catch(() => undefined);
     }
-    const receivedAt = pending?.receivedAt ?? Date.now();
+    // The wait counts from when the message reached the server, so the time spent keeping it
+    // and checking the PIN is part of the wait instead of added to it.
+    const arrivedAt = this.arrivedAt.get(message) ?? Date.now();
+    const receivedAt = pending?.receivedAt ?? arrivedAt;
     const messages = [...(pending?.messages ?? []), message];
     const hasFiles = messages.some((sent) => sent.photo || sent.document);
-    const timer = setTimeout(
-      () => {
-        this.gathering.delete(chatId);
-        this.enqueue(chatId, () =>
-          this.onRequest(chatId, userId, messages, receivedAt).finally(() =>
-            this.settle(messages)
-          )
-        );
-      },
-      hasFiles ? GATHER_FILES_MS : GATHER_MS
-    );
+    const wait = (hasFiles ? GATHER_FILES_MS : GATHER_MS) - (Date.now() - arrivedAt);
+
+    const go = () => {
+      // Another message from this chat is still on its way in: it belongs with these.
+      if (this.arrivals.has(chatId) || this.gates.has(chatId)) {
+        const timer = setTimeout(go, STILL_ARRIVING_MS);
+        this.gathering.set(chatId, { messages, timer, receivedAt });
+        return;
+      }
+      this.gathering.delete(chatId);
+      this.enqueue(chatId, () =>
+        this.onRequest(chatId, userId, messages, receivedAt).finally(() =>
+          this.settle(messages)
+        )
+      );
+    };
+    const timer = setTimeout(go, Math.max(0, wait));
     this.gathering.set(chatId, { messages, timer, receivedAt });
   }
 

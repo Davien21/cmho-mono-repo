@@ -59,17 +59,26 @@ const isObvious = (pin: string) =>
 
 class PinService {
   async status(userId: number): Promise<PinStatus> {
+    return (await this.look(userId)).status;
+  }
+
+  /** The status, and whether the locked chat has already asked for the PIN. */
+  async look(userId: number): Promise<{ status: PinStatus; wasAsked: boolean }> {
     const pin = await PayrollChatPin.findOne({ userId }).lean();
     const now = Date.now();
+    const wasAsked = Boolean(pin?.askedAt);
     if (!pin?.hash) {
       const isConfirming =
         pin?.candidateHash &&
         pin.candidateAt &&
         now - pin.candidateAt.getTime() < CONFIRM_WITHIN_MS;
-      return isConfirming ? "confirming" : "unset";
+      return { status: isConfirming ? "confirming" : "unset", wasAsked };
     }
-    if (pin.blockedUntil && pin.blockedUntil.getTime() > now) return "blocked";
-    return pin.openUntil && pin.openUntil.getTime() > now ? "open" : "locked";
+    if (pin.blockedUntil && pin.blockedUntil.getTime() > now) {
+      return { status: "blocked", wasAsked };
+    }
+    const isOpen = pin.openUntil && pin.openUntil.getTime() > now;
+    return { status: isOpen ? "open" : "locked", wasAsked };
   }
 
   /** Each message or tap keeps the chat open a little longer. */
@@ -174,11 +183,14 @@ class PinService {
    * Checks a PIN sent to a locked chat. A try is counted before it is compared, in one
    * database step, so guesses sent in a burst cannot all read the same count.
    */
-  async verify(userId: number, pin: string): Promise<PinCheck> {
-    const unasked = await PayrollChatPin.findOneAndUpdate(
-      { userId, hash: { $ne: null }, askedAt: null },
-      { $set: { askedAt: new Date() } }
-    ).lean();
+  async verify(userId: number, pin: string, wasAsked = false): Promise<PinCheck> {
+    // When the caller has just seen that the PIN was asked for, this lookup would find nothing.
+    const unasked = wasAsked
+      ? null
+      : await PayrollChatPin.findOneAndUpdate(
+          { userId, hash: { $ne: null }, askedAt: null },
+          { $set: { askedAt: new Date() } }
+        ).lean();
     if (unasked) {
       return (await bcrypt.compare(pin, unasked.hash!))
         ? this.open(userId)
