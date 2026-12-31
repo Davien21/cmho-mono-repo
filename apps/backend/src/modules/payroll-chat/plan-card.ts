@@ -16,6 +16,7 @@ import type { InlineKeyboard } from "./telegram.client";
 
 const MESSAGE_LIMIT = 3800;
 const BUTTON_NAME_LIMIT = 18;
+const TEST_MODE = "<i>Test mode: no real money moves.</i>";
 
 const bankLine = (line: IPayPlanLine, showFullBank: boolean) => {
   if (!line.bank) return null;
@@ -44,34 +45,45 @@ const splitIntoMessages = (blocks: string[]) => {
   return messages;
 };
 
-const totalsText = (totals: PlanTotals) => {
-  const balance =
-    totals.shortKobo > 0
-      ? `Balance ${naira(totals.availableKobo)} ⚠️ short by ${naira(totals.shortKobo)}`
-      : `Balance ${naira(totals.availableKobo)} ✅`;
-  return `<b>${naira(totals.salariesKobo)}</b> to pay + ${naira(totals.chargesKobo)} bank charges\n${balance}`;
+const moneyLine = (totals: PlanTotals) => {
+  if (totals.shortKobo > 0) {
+    return `You don't have enough money to make this payment. Top up at least ${naira(totals.shortKobo)} to continue.`;
+  }
+  const charges = `${naira(totals.chargesKobo)} bank ${totals.payCount === 1 ? "charge" : "charges"}`;
+  return `${charges} · Balance ${naira(totals.availableKobo)}`;
 };
 
-/** A plan too long for a message goes out as a PDF with this under it. */
+const cantPayBlock = (plan: IPayPlan) => {
+  const blocked = plan.lines.filter((line) => line.blockedReason);
+  if (blocked.length === 0) return null;
+  const rows = blocked.map(
+    (line) =>
+      `• ${escapeHtml(line.listedName)}: ${escapeHtml(line.blockedReason ?? "")}`
+  );
+  return `<b>Can't pay yet</b>\n${rows.join("\n")}`;
+};
+
+/** A longer list goes out as a PDF with a short summary under it. */
 export const LONG_PLAN = 5;
 
 export const renderPlanSummary = (plan: IPayPlan, totals: PlanTotals) => {
   const payable = payableLines(plan);
   const count = (label: string, n: number) => (n > 0 ? `${n} ${label}` : null);
   const flags = [
-    count("new", payable.filter((line) => line.isNewPerson).length),
     count(
       "to check ⚠️",
-      payable.filter((line) => line.notes.some((note) => note.startsWith("⚠️"))).length
+      payable.filter((line) => warningsOf(line).length > 0).length
     ),
-    count("cannot be paid", plan.lines.length - payable.length),
+    count("can't be paid yet", plan.lines.length - payable.length),
   ].filter(Boolean);
 
   return [
-    `<b>Pay plan</b> · ${people(payable.length)}`,
-    totalsText(totals),
+    "<b>Here's what I'll send</b>",
+    `${people(payable.length)} · ${naira(totals.salariesKobo)}`,
+    moneyLine(totals),
     ...(flags.length > 0 ? [flags.join(" · ")] : []),
-    ...(plan.mode === "sandbox" ? ["<i>Test mode: no real money moves.</i>"] : []),
+    "Everyone is listed in the PDF.",
+    ...(plan.mode === "sandbox" ? [TEST_MODE] : []),
   ].join("\n");
 };
 
@@ -81,35 +93,31 @@ export const renderPlan = (
   options: { showFullBank?: boolean } = {}
 ): string[] => {
   const payable = payableLines(plan);
-  const blocked = plan.lines.filter((line) => line.blockedReason);
+  const blocks: string[] = [];
 
-  const blocks = [`<b>Pay plan</b> · ${people(payable.length)}`];
-
-  payable.forEach((line, index) => {
-    const rows = [
-      `${index + 1}. <b>${escapeHtml(line.name)}</b> — ${naira(line.amountKobo)}`,
-    ];
-    const bank = bankLine(line, Boolean(options.showFullBank));
-    if (bank) rows.push(`    ${escapeHtml(bank)}`);
-    warningsOf(line).forEach((note) => rows.push(`    ${escapeHtml(note)}`));
-    blocks.push(rows.join("\n"));
-  });
-
-  if (blocked.length > 0) {
-    const rows = blocked.map(
-      (line) =>
-        `• ${escapeHtml(line.listedName)} (${naira(line.amountKobo)}): ${escapeHtml(line.blockedReason ?? "")}`
-    );
-    blocks.push(
-      `<b>Cannot pay ${people(blocked.length)}</b>\n${rows.join("\n")}`
-    );
+  if (payable.length > 0) {
+    blocks.push("<b>Here's what I'll send</b>");
+    payable.forEach((line, index) => {
+      const number = payable.length > 1 ? `${index + 1}. ` : "";
+      const rows = [`${number}${escapeHtml(line.name)} · ${naira(line.amountKobo)}`];
+      const bank = bankLine(line, Boolean(options.showFullBank));
+      if (bank) rows.push(`    ${escapeHtml(bank)}`);
+      warningsOf(line).forEach((note) => rows.push(`    ${escapeHtml(note)}`));
+      blocks.push(rows.join("\n"));
+    });
   }
 
-  if (payable.length > 0) blocks.push(totalsText(totals));
+  const cantPay = cantPayBlock(plan);
+  if (cantPay) blocks.push(cantPay);
 
-  if (plan.mode === "sandbox") {
-    blocks.push("<i>Test mode: no real money moves.</i>");
+  if (payable.length > 0) {
+    const sum =
+      payable.length > 1
+        ? `${people(payable.length)} · ${naira(totals.salariesKobo)}\n`
+        : "";
+    blocks.push(`${sum}${moneyLine(totals)}`);
   }
+  if (plan.mode === "sandbox") blocks.push(TEST_MODE);
 
   return splitIntoMessages(blocks);
 };
@@ -122,11 +130,15 @@ export const planButtons = (
   const cancel = { text: "Cancel", callback_data: `cancel:${plan._id}` };
   if (totals.shortKobo > 0) return [[cancel]];
 
+  // The amount on the button is what the people receive. The charge is on the card.
+  const amount = naira(totals.salariesKobo);
   return [
     [
       {
-        // What the people receive: the charge is the hospital's cost, shown on the card.
-        text: `✅ Pay ${naira(totals.salariesKobo)} to ${people(totals.payCount)}`,
+        text:
+          totals.payCount === 1
+            ? `Pay ${amount}`
+            : `Pay ${amount} to ${people(totals.payCount)}`,
         callback_data: `pay:${plan._id}`,
       },
     ],
@@ -162,59 +174,55 @@ export const progressOf = (transactions: PaidTransaction[]): PlanProgress => {
   };
 };
 
-export const renderProgress = (progress: PlanProgress) => {
-  const done = progress.total - progress.pending;
-  return `⏳ Paying ${people(progress.total)}… ${done} of ${progress.total} done`;
-};
+export const SENDING = "Sending now…";
 
-const failureLine = (tx: PaidTransaction, ending: string) => {
-  const reason = (tx.providerMeta.failureReason || "The bank refused it").replace(
+export const renderProgress = (progress: PlanProgress) =>
+  progress.total === 1
+    ? SENDING
+    : `Sending… ${progress.total - progress.pending} of ${progress.total} done`;
+
+const failureLine = (tx: PaidTransaction) => {
+  const reason = (tx.providerMeta.failureReason || "The bank turned it down").replace(
     /\.$/,
     ""
   );
-  return `❌ <b>${escapeHtml(tx.employee.name)}</b> ${naira(tx.amountInKobo)} — ${escapeHtml(reason)}. ${ending}`;
+  return `${escapeHtml(tx.employee.name)}'s ${naira(tx.amountInKobo)} didn't go through. ${escapeHtml(reason)}.`;
 };
 
 export const renderResult = (progress: PlanProgress) => {
-  const paidKobo = progress.paid.reduce((sum, tx) => sum + tx.amountInKobo, 0);
   const rows: string[] = [];
+  const failures = [...progress.held, ...progress.notSent];
 
   if (progress.paid.length === progress.total) {
-    const who =
-      progress.total === 1
-        ? `${escapeHtml(progress.paid[0].employee.name)} paid`
-        : `All ${people(progress.total)} paid`;
-    rows.push(`✅ <b>${who}</b> · ${naira(paidKobo)}`);
-  } else {
+    const [only] = progress.paid;
     rows.push(
-      `<b>Paid ${progress.paid.length} of ${progress.total}</b> · ${naira(paidKobo)}`
+      progress.total === 1
+        ? `Done. ${naira(only.amountInKobo)} has reached ${escapeHtml(only.employee.name)}.`
+        : `Done. All ${progress.total} have been paid.`
     );
+  } else if (progress.paid.length > 0 || progress.total > failures.length) {
+    rows.push(`${progress.paid.length} of ${progress.total} have been paid.`);
   }
 
-  progress.held.forEach((tx) =>
-    rows.push(
-      failureLine(tx, "The money is held for them: pay again or return it.")
-    )
-  );
-  progress.notSent.forEach((tx) =>
-    rows.push(failureLine(tx, "Nothing left the balance."))
-  );
+  failures.forEach((tx) => rows.push(failureLine(tx)));
   progress.returned.forEach((tx) =>
     rows.push(
-      `↩️ ${escapeHtml(tx.employee.name)} ${naira(tx.amountInKobo)} — returned to the balance`
+      `${escapeHtml(tx.employee.name)}'s ${naira(tx.amountInKobo)} is back in your balance.`
     )
   );
 
   return rows.join("\n");
 };
 
+/** "Cancel" on a failed salary brings the money back to the balance. */
 export const resultButtons = (progress: PlanProgress): InlineKeyboard | undefined => {
   if (progress.held.length === 0) return undefined;
+  const isOnlyOne = progress.held.length === 1;
   return progress.held.map((tx) => {
-    const name = tx.employee.name.slice(0, BUTTON_NAME_LIMIT);
+    const who = isOnlyOne ? "" : `: ${tx.employee.name.slice(0, BUTTON_NAME_LIMIT)}`;
     return [
-      { text: `Pay again: ${name}`, callback_data: `retry:${tx._id}` },
-      { text: `Return: ${name}`, callback_data: `return:${tx._id}` },
+      { text: `Try again${who}`, callback_data: `retry:${tx._id}` },
+      { text: `Cancel${who}`, callback_data: `return:${tx._id}` },
     ];
   });
 };
@@ -222,11 +230,11 @@ export const resultButtons = (progress: PlanProgress): InlineKeyboard | undefine
 const salaryText = (salary: number) => naira(Math.round(salary * 100));
 
 const staffRows = (item: IStaffChangeItem) => {
-  const name = `<b>${escapeHtml(item.name)}</b>`;
-  if (item.action === "remove") return [`🗑 Remove ${name}`];
+  const name = escapeHtml(item.name);
+  if (item.action === "remove") return [`Remove ${name} from your staff list`];
 
-  const details: string[] = [];
   const { set } = item;
+  const details: string[] = [];
   if (set.name) details.push(`Name: ${escapeHtml(set.name)}`);
   if (set.salary !== undefined) {
     details.push(
@@ -246,36 +254,51 @@ const staffRows = (item: IStaffChangeItem) => {
   }
   item.notes.forEach((note) => details.push(escapeHtml(note)));
 
-  const title = item.action === "add" ? `➕ Add ${name}` : `✏️ Change ${name}`;
-  return [title, ...details.map((detail) => `    • ${detail}`)];
+  const title = item.action === "add" ? `Add ${name}` : `Change ${name}`;
+  return [title, ...details.map((detail) => `    ${detail}`)];
 };
 
 export const renderStaffChange = (change: IStaffChange): string[] => {
   const ready = readyItems(change);
   const blocked = change.items.filter((item) => item.blockedReason);
-  const count = ready.length === 1 ? "1 change" : `${ready.length} changes`;
 
-  const blocks = [`<b>Staff list</b> · ${count}`];
-  ready.forEach((item) => blocks.push(staffRows(item).join("\n")));
+  const blocks: string[] = [];
+  if (ready.length > 0) {
+    blocks.push("<b>Here's what I'll change</b>");
+    ready.forEach((item) => blocks.push(staffRows(item).join("\n")));
+  }
   if (blocked.length > 0) {
     const rows = blocked.map(
       (item) => `• ${escapeHtml(item.name)}: ${escapeHtml(item.blockedReason ?? "")}`
     );
-    blocks.push(`<b>Cannot do</b>\n${rows.join("\n")}`);
+    blocks.push(`<b>Can't do yet</b>\n${rows.join("\n")}`);
   }
   return splitIntoMessages(blocks);
 };
 
 export const staffChangeButtons = (change: IStaffChange): InlineKeyboard | undefined => {
-  const ready = readyItems(change).length;
-  if (ready === 0) return undefined;
+  const ready = readyItems(change);
+  if (ready.length === 0) return undefined;
+  const isOneRemoval = ready.length === 1 && ready[0].action === "remove";
   return [
     [
       {
-        text: `✅ Confirm ${ready === 1 ? "this change" : `${ready} changes`}`,
+        text: isOneRemoval ? "Yes, remove" : "Yes, go ahead",
         callback_data: `staff:${change._id}`,
       },
     ],
     [{ text: "Cancel", callback_data: `staffcancel:${change._id}` }],
   ];
+};
+
+export const renderStaffDone = (change: IStaffChange) => {
+  const outcome = {
+    add: "has been added",
+    update: "has been updated",
+    remove: "is off the list",
+  } as const;
+  const lines = readyItems(change).map(
+    (item) => `${item.set.name ?? item.name} ${outcome[item.action]}.`
+  );
+  return lines.length === 1 ? `Done. ${lines[0]}` : `Done.\n${lines.join("\n")}`;
 };

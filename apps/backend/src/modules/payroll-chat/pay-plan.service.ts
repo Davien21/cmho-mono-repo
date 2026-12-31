@@ -309,7 +309,7 @@ class PayPlanService {
             line.name = resolved.bank.account_name;
           } else if (!namesOverlap(resolved.bank.account_name, line.name)) {
             line.notes.push(
-              `⚠️ The bank says this account belongs to ${resolved.bank.account_name}`
+              `⚠️ The bank has this account under ${resolved.bank.account_name}`
             );
           }
         }
@@ -318,8 +318,8 @@ class PayPlanService {
       } else {
         block(
           employee
-            ? "No bank details on record or on the list"
-            : "Not an employee yet, and no bank details on the list"
+            ? "No bank details on record"
+            : "Not on your staff list, and no bank details given"
         );
       }
 

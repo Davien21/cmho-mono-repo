@@ -107,7 +107,7 @@ class StaffChangeService {
       }
       const holder = item.set.bank.account_name;
       if (!namesOverlap(holder, item.set.name ?? item.name)) {
-        item.notes.push(`⚠️ The bank says this account belongs to ${holder}`);
+        item.notes.push(`⚠️ The bank has this account under ${holder}`);
       }
     } else if (request.bankName) {
       return block("A bank was given without an account number");

@@ -68,7 +68,7 @@ class PinService {
 
   /** First entry of a new PIN. Returns why it was turned down, or null when it was taken. */
   async propose(userId: number, pin: string): Promise<string | null> {
-    if (isObvious(pin)) return "That one is too easy to guess. Choose another.";
+    if (isObvious(pin)) return "That one is too easy to guess. Please pick another.";
     await PayrollChatPin.updateOne(
       { userId },
       {
