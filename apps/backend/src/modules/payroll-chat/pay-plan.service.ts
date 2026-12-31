@@ -123,7 +123,32 @@ export interface PlanTotals {
   totalKobo: number;
   availableKobo: number;
   shortKobo: number;
+  /** What has gone out, or is set to go out, on the day this plan would be sent. */
+  usedOfLimitKobo: number;
+  overLimitKobo: number;
 }
+
+// The most that can leave the account in one day. Bank charges are counted in, so the chat
+// stops a little early rather than a little late.
+export const DAILY_LIMIT_KOBO = 5_000_000_00;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The Lagos day that holds a moment. */
+const dayOf = (moment: Date) => {
+  const clock = new Date(moment.getTime() + LAGOS_UTC_OFFSET_HOURS * 60 * 60 * 1000);
+  const start = new Date(
+    Date.UTC(
+      clock.getUTCFullYear(),
+      clock.getUTCMonth(),
+      clock.getUTCDate(),
+      -LAGOS_UTC_OFFSET_HOURS
+    )
+  );
+  return { $gte: start, $lt: new Date(start.getTime() + DAY_MS) };
+};
+
+const withCharges = (lines: IPayPlanLine[]) =>
+  lines.reduce((sum, line) => sum + line.amountKobo + PAYOUT_FEE_KOBO, 0);
 
 export const monthOf = (date: Date) =>
   new Intl.DateTimeFormat("en-CA", {
@@ -189,12 +214,47 @@ class PayPlanService {
   // in "starting" really has stalled.
   private starting = new Set<string>();
 
-  async totals(plan: Pick<IPayPlan, "lines">): Promise<PlanTotals> {
+  /** What has gone out or is on its way on the Lagos day of `moment`, charges included. */
+  async sentOn(moment: Date) {
+    const [sent] = await Transaction.aggregate<{ kobo: number; count: number }>([
+      {
+        $match: {
+          createdAt: dayOf(moment),
+          status: { $in: SENT_OR_ON_ITS_WAY },
+          "providerMeta.mode": bachsClient.mode,
+        },
+      },
+      { $group: { _id: null, kobo: { $sum: "$amountInKobo" }, count: { $sum: 1 } } },
+    ]);
+    return sent ? sent.kobo + sent.count * PAYOUT_FEE_KOBO : 0;
+  }
+
+  /** What other scheduled plans are set to send on the Lagos day of `moment`. */
+  private async scheduledOn(moment: Date, exceptPlanId?: unknown) {
+    const others = await PayPlan.find({
+      status: PayPlanStatus.SCHEDULED,
+      sendAt: dayOf(moment),
+      ...(exceptPlanId ? { _id: { $ne: exceptPlanId } } : {}),
+    })
+      .select("lines")
+      .lean<IPayPlan[]>();
+    return others.reduce((sum, other) => sum + withCharges(payableLines(other)), 0);
+  }
+
+  async totals(
+    plan: Pick<IPayPlan, "lines"> & Partial<Pick<IPayPlan, "_id" | "sendAt">>
+  ): Promise<PlanTotals> {
     const lines = payableLines(plan);
     const salariesKobo = lines.reduce((sum, line) => sum + line.amountKobo, 0);
     const chargesKobo = PAYOUT_FEE_KOBO * lines.length;
-    const { availableKobo } = await freshBalance();
     const totalKobo = salariesKobo + chargesKobo;
+    // A plan for later is measured against its own day, with what else is set to go then.
+    const [{ availableKobo }, sentKobo, scheduledKobo] = await Promise.all([
+      freshBalance(),
+      this.sentOn(plan.sendAt ?? new Date()),
+      plan.sendAt ? this.scheduledOn(plan.sendAt, plan._id) : 0,
+    ]);
+    const usedOfLimitKobo = sentKobo + scheduledKobo;
 
     return {
       payCount: lines.length,
@@ -204,6 +264,8 @@ class PayPlanService {
       totalKobo,
       availableKobo,
       shortKobo: Math.max(0, totalKobo - availableKobo),
+      usedOfLimitKobo,
+      overLimitKobo: Math.max(0, usedOfLimitKobo + totalKobo - DAILY_LIMIT_KOBO),
     };
   }
 
@@ -1124,6 +1186,14 @@ class PayPlanService {
     }
     if (payableLines(plan).length === 0) {
       throw new BadRequestError("Nobody on this one can be paid yet.");
+    }
+    // Checked again at the moment of sending: other payments may have gone out since this
+    // was shown, and a scheduled one is shown days before it is sent.
+    const sentKobo = await this.sentOn(new Date());
+    if (sentKobo + withCharges(payableLines(plan)) > DAILY_LIMIT_KOBO) {
+      throw new BadRequestError(
+        `That would go over today's ${naira(DAILY_LIMIT_KOBO)} limit: ${naira(sentKobo)} has gone out today, so I haven't sent it.`
+      );
     }
 
     const amountsKobo = await this.saveRecords(plan);

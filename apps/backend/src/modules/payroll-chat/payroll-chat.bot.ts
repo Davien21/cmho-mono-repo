@@ -1152,7 +1152,9 @@ class PayrollChatBot {
         : "You don't have enough money to make this payment.";
     await this.tell(
       plan.chatId,
-      escapeHtml(`I couldn't send the payment you scheduled for ${when}, so nothing was sent. ${why}`)
+      escapeHtml(
+        `I couldn't send the payment you scheduled for ${when}, so nothing was sent. ${why.replace(/, so I haven't sent it\.$/, ".")}`
+      )
     );
     await this.actionsFor(plan.chatId).showPlan(waiting);
   }

@@ -19,6 +19,7 @@ import { matchEmployee, nameTokens } from "./matching";
 import { isCaution } from "./notes";
 import { IPayPlan, payableLines } from "./pay-plan.model";
 import payPlanService, {
+  DAILY_LIMIT_KOBO,
   ChatContext,
   ListedPerson,
   monthOf,
@@ -340,6 +341,14 @@ const summarisePlan = (plan: IPayPlan, totals: ShownPlan) => {
     leaves_the_balance: naira(totals.totalKobo),
     balance: naira(totals.availableKobo),
     short_by: totals.shortKobo > 0 ? naira(totals.shortKobo) : null,
+    ...(totals.overLimitKobo > 0
+      ? {
+          over_the_daily_limit:
+            "It goes over what can be sent in one day, so the message has no button to send it and says so. They can send fewer people today, or send the rest on another day.",
+          daily_limit: naira(DAILY_LIMIT_KOBO),
+          already_counted_that_day: naira(totals.usedOfLimitKobo),
+        }
+      : {}),
     cannot_pay: plan.lines
       .filter((line) => line.blockedReason)
       .map((line) => ({ name: line.listedName, reason: line.blockedReason })),
@@ -354,17 +363,21 @@ const summarisePlan = (plan: IPayPlan, totals: ShownPlan) => {
 
 const getOverview = async () => {
   const mode = bachsClient.mode;
-  const [balance, stats, unfinished, months] = await Promise.all([
+  const [balance, stats, unfinished, months, sentTodayKobo] = await Promise.all([
     freshBalance(),
     employeeService.getEmployeeStats(),
     transactionsService.getUnfinishedPayments(mode),
     transactionsService.getMonthlySummary(),
+    payPlanService.sentOn(new Date()),
   ]);
   const thisMonth = months.find((m) => m.month === monthOf(new Date()));
 
   return {
     balance_available: naira(balance.availableKobo),
     balance_still_arriving: naira(balance.pendingKobo),
+    daily_limit: naira(DAILY_LIMIT_KOBO),
+    sent_today_with_charges: naira(sentTodayKobo),
+    can_still_send_today: naira(Math.max(0, DAILY_LIMIT_KOBO - sentTodayKobo)),
     employees: stats.totalEmployees,
     salaries_on_record_per_month: naira(toKobo(stats.totalMonthlySalaries)),
     this_month: thisMonth

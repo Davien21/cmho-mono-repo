@@ -73,6 +73,15 @@ list. A different bank account for someone on record replaces the one on record,
 on the card. People paid from a list get a placeholder email (`payroll+<id>@cmho.xyz`) when none
 is given, because Bachs needs one to open an account.
 
+## The daily limit
+
+No more than `DAILY_LIMIT_KOBO` (₦5,000,000) can leave the account in one day. `totals` counts
+what has gone out or is on its way that Lagos day, bank charges included, and for a plan for
+later also what else is scheduled for its day. A plan that would go over is shown with the
+reason and no button to send it. `open()` checks again at the moment of sending, which covers
+a tap after other payments went out, and scheduled and repeating plans. Pay runs started from
+the portal are counted but not stopped: that check lives in the chat only.
+
 ## Payments for later
 
 A request with a day or a time is stored with `sendAt`, and its message carries a Schedule

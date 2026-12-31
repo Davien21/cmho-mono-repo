@@ -21,6 +21,7 @@ import {
   IPayPlanLine,
   payableLines,
 } from "./pay-plan.model";
+import { DAILY_LIMIT_KOBO } from "./pay-plan.service";
 import type { PlanTotals } from "./pay-plan.service";
 import type { StaffChangeOutcome } from "./staff-change.service";
 import {
@@ -161,9 +162,11 @@ export const renderReminder = (plan: IPayPlan, totals: PlanTotals) => {
   );
   return [
     `Reminder: at ${time} I'll send ${toWhom(plan)}${plan.repeat ? `, as I do ${everySo(plan)}` : ""}.`,
-    ...(totals.shortKobo > 0
-      ? [`Top up at least ${naira(totals.shortKobo)} before then, or it won't be sent.`]
-      : []),
+    ...(totals.overLimitKobo > 0
+      ? [`${overLimitLine(totals, plan)} It won't be sent unless that changes.`]
+      : totals.shortKobo > 0
+        ? [`Top up at least ${naira(totals.shortKobo)} before then, or it won't be sent.`]
+        : []),
     ...blocked
       .slice(0, MAX_BLOCKED_ROWS)
       .map((line) => escapeHtml(`Left out this time: ${line.name}. ${line.blockedReason}.`)),
@@ -201,7 +204,21 @@ export const scheduledButtons = (plan: IPayPlan): InlineKeyboard =>
 export const shortfallLine = (shortKobo: number) =>
   `You don't have enough money to make this payment. Top up at least ${naira(shortKobo)} to continue.`;
 
+/** Said when a request would take the day past what can leave the account in one day. */
+export const overLimitLine = (totals: PlanTotals, plan: Pick<IPayPlan, "sendAt">) => {
+  const limit = naira(DAILY_LIMIT_KOBO);
+  const used = naira(totals.usedOfLimitKobo);
+  const left = naira(Math.max(0, DAILY_LIMIT_KOBO - totals.usedOfLimitKobo));
+  if (totals.totalKobo > DAILY_LIMIT_KOBO) {
+    return `This is more than the ${limit} that can go out in one day, so I can't send it in one go.`;
+  }
+  return plan.sendAt
+    ? `This goes over the ${limit} daily limit: ${used} is already set to go out that day, which leaves ${left}.`
+    : `This goes over today's ${limit} limit: ${used} has gone out today, which leaves ${left}.`;
+};
+
 const moneyLine = (totals: PlanTotals, plan: IPayPlan) => {
+  if (totals.overLimitKobo > 0) return overLimitLine(totals, plan);
   if (totals.shortKobo > 0 && !plan.sendAt) return shortfallLine(totals.shortKobo);
   const charges = `${naira(totals.chargesKobo)} bank ${totals.payCount === 1 ? "charge" : "charges"}`;
   // A payment for later can be approved before the money is in, so it is a reminder here.
@@ -339,6 +356,7 @@ export const planButtons = (
 ): InlineKeyboard | undefined => {
   if (totals.payCount === 0) return undefined;
   const cancel = { text: "Cancel", callback_data: `cancel:${plan._id}` };
+  if (totals.overLimitKobo > 0) return [[cancel]];
   if (plan.sendAt) {
     return [
       [
