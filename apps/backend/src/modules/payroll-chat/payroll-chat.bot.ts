@@ -36,6 +36,11 @@ import {
   renderProgress,
   renderResult,
   renderSalariesUpdated,
+  renderScheduled,
+  renderScheduledItem,
+  renderUnscheduled,
+  scheduledButtons,
+  whenText,
   renderSalaryOffer,
   renderStaffChange,
   renderStaffDone,
@@ -820,7 +825,7 @@ class PayrollChatBot {
           const sent = await telegramClient.sendDocument(
             chatId,
             {
-              name: "pay-plan.pdf",
+              name: "payment-list.pdf",
               data: await renderPlanPdf(plan, totals),
               mimeType: "application/pdf",
             },
@@ -876,6 +881,14 @@ class PayrollChatBot {
         }
         return true;
       },
+      showScheduled: async (plans) => {
+        for (const plan of plans) {
+          await telegramClient.sendMessage(chatId, renderScheduledItem(plan), {
+            html: true,
+            buttons: scheduledButtons(plan),
+          });
+        }
+      },
       sendFile: async (file, caption) => {
         await telegramClient.sendDocument(
           chatId,
@@ -922,7 +935,16 @@ class PayrollChatBot {
 
     try {
       if (action === "pay") await this.pay(chatId, userId, firstName, id, message.message_id);
-      else if (action === "cancel") await this.cancel(chatId, id, message.message_id);
+      else if (action === "schedule") {
+        await this.schedule(chatId, userId, firstName, id, message.message_id);
+      } else if (action === "unschedule") {
+        const plan = await payPlanService.unschedule(id, chatId);
+        await telegramClient.removeButtons(chatId, message.message_id);
+        await this.tell(
+          chatId,
+          plan ? renderUnscheduled(plan) : await this.whyNotCancelled(id, chatId)
+        );
+      } else if (action === "cancel") await this.cancel(chatId, id, message.message_id);
       else if (action === "retry") await this.retry(chatId, id, message.message_id);
       else if (action === "return") await this.returnMoney(chatId, id, message.message_id);
       else if (action === "staff") await this.applyStaffChange(chatId, id, message.message_id);
@@ -1021,6 +1043,72 @@ class PayrollChatBot {
     );
   }
 
+  private async schedule(
+    chatId: number,
+    userId: number,
+    firstName: string,
+    planId: string,
+    cardMessageId: number
+  ) {
+    const plan = await payPlanService.schedule(planId, chatId, userId);
+    await telegramClient.removeButtons(chatId, cardMessageId).catch(() => undefined);
+    await this.tell(chatId, renderScheduled(plan), scheduledButtons(plan));
+
+    const lines = payableLines(plan);
+    const sumKobo = lines.reduce((sum, line) => sum + line.amountKobo, 0);
+    await this.tellOwners(
+      `${firstName.trim() || "Someone"} scheduled a payment of ${naira(sumKobo)} to ${people(lines.length)} for ${whenText(plan.sendAt ?? new Date())} from this payroll chat.`,
+      userId
+    );
+  }
+
+  /**
+   * Sends the scheduled payments whose time has come. The tap that scheduled each one was
+   * the approval; the pay code's own checks (balance, bank details, unfinished payments) run
+   * again now. One that cannot be sent comes back as an ordinary request with a Pay button.
+   */
+  private async sendDue() {
+    for (const plan of await payPlanService.claimDue()) {
+      const when = whenText(plan.sendAt ?? new Date());
+      const status = await telegramClient
+        .sendMessage(plan.chatId, `Sending the payment you scheduled for ${when}…`)
+        .catch(() => null);
+      try {
+        const started = await payPlanService.startScheduled(plan);
+        this.watchCloselyUntil = Date.now() + CLOSE_WATCH_FOR_MS;
+        await payPlanService.update(started._id, {
+          progressMessageId: status?.message_id ?? null,
+          lastProgress: SENDING,
+        });
+      } catch (error) {
+        if (!(error as { isOperational?: boolean }).isOperational) {
+          logger.error(`Scheduled pay plan ${plan._id} could not start: ${error}`);
+        }
+        await this.sayNotSent(plan, when, error).catch((failure) =>
+          logger.error(`Scheduled pay plan ${plan._id}: could not say it was not sent: ${failure}`)
+        );
+      }
+    }
+  }
+
+  private async sayNotSent(plan: IPayPlan, when: string, error: unknown) {
+    const waiting = await payPlanService.findForChat(String(plan._id), plan.chatId);
+    const isShort = /^Insufficient balance/i.test((error as Error).message ?? "");
+    const shortKobo = isShort
+      ? ((await payPlanService.totals(waiting).catch(() => null))?.shortKobo ?? 0)
+      : 0;
+    const why = !isShort
+      ? messageOf(error)
+      : shortKobo > 0
+        ? shortfallLine(shortKobo)
+        : "You don't have enough money to make this payment.";
+    await this.tell(
+      plan.chatId,
+      escapeHtml(`I couldn't send the payment you scheduled for ${when}, so nothing was sent. ${why}`)
+    );
+    await this.actionsFor(plan.chatId).showPlan(waiting);
+  }
+
   private async cancel(chatId: number, planId: string, cardMessageId: number) {
     const wasCancelled = await payPlanService.cancel(planId, chatId);
     await telegramClient.removeButtons(chatId, cardMessageId);
@@ -1033,8 +1121,10 @@ class PayrollChatBot {
   private async whyNotCancelled(planId: string, chatId: number) {
     const plan = await payPlanService.findForChat(planId, chatId).catch(() => null);
     if (!plan) return "I can't find that one any more.";
-    return plan.status === PayPlanStatus.CANCELLED
-      ? "That one's already cancelled."
+    if (plan.status === PayPlanStatus.CANCELLED) return "That one's already cancelled.";
+    if (plan.status === PayPlanStatus.SCHEDULED) return "Tap Cancel it on the scheduled one.";
+    return [PayPlanStatus.STARTING, PayPlanStatus.PAYING, PayPlanStatus.DONE].includes(plan.status)
+      ? "That one has already been sent, so it can't be cancelled."
       : payPlanService.whyNotWaiting(plan);
   }
 
@@ -1105,6 +1195,10 @@ class PayrollChatBot {
     this.lastWatchAt = Date.now();
 
     try {
+      await this.sendDue().catch((error) =>
+        logger.error(`Payroll chat scheduled payments: ${error}`)
+      );
+
       for (const plan of await payPlanService.recoverStalledStarts()) {
         await telegramClient.sendMessage(
           plan.chatId,

@@ -44,6 +44,10 @@ import {
 const { Types } = mongoose;
 
 const PLAN_LIFETIME_MS = 60 * 60 * 1000;
+const SOONEST_SEND_MS = 2 * 60 * 1000;
+const LATEST_SEND_MS = 90 * 24 * 60 * 60 * 1000;
+// A scheduled payment the server could not send within this of its time is not sent late.
+const TOO_LATE_MS = 6 * 60 * 60 * 1000;
 const NOT_FOUND = "I can't find that one any more, so nothing was sent.";
 const STALE_START_MS = 2 * 60 * 1000;
 const PAYEE_POSITION = "Payee";
@@ -444,7 +448,8 @@ class PayPlanService {
     context: ChatContext,
     lines: IPayPlanLine[],
     source: string,
-    expiresAt = new Date(Date.now() + PLAN_LIFETIME_MS)
+    expiresAt = new Date(Date.now() + PLAN_LIFETIME_MS),
+    sendAt: Date | null = null
   ) {
     const replaced = await PayPlan.find({
       chatId: context.chatId,
@@ -465,6 +470,7 @@ class PayPlanService {
       lines,
       payRunKey: `tg-${new Types.ObjectId()}`,
       expiresAt,
+      sendAt,
     });
 
     return {
@@ -475,20 +481,44 @@ class PayPlanService {
     };
   }
 
+  /**
+   * The moment a payment was asked to be sent at, from Lagos time written as
+   * 2026-11-30T09:00. Lagos keeps one offset all year.
+   */
+  sendTime(lagosTime: unknown): Date | null {
+    if (lagosTime === undefined || lagosTime === null || lagosTime === "") return null;
+    const parts = String(lagosTime).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+    if (!parts) throw new BadRequestError("A time to send must look like 2026-11-30T09:00");
+    const [year, month, day, hour, minute] = parts.slice(1).map(Number);
+    const at = new Date(Date.UTC(year, month - 1, day, hour - LAGOS_UTC_OFFSET_HOURS, minute));
+    const fromNow = at.getTime() - Date.now();
+    if (Number.isNaN(fromNow)) {
+      throw new BadRequestError("A time to send must look like 2026-11-30T09:00");
+    }
+    if (fromNow < SOONEST_SEND_MS) {
+      throw new BadRequestError("That time has already passed, or is only a moment away");
+    }
+    if (fromNow > LATEST_SEND_MS) {
+      throw new BadRequestError("A payment can be scheduled at most 90 days ahead");
+    }
+    return at;
+  }
+
   async draftFromList(
     context: ChatContext,
     people: ListedPerson[],
-    readerSaysThousands: boolean
+    readerSaysThousands: boolean,
+    sendAt: Date | null = null
   ) {
     if (people.length === 0) throw new BadRequestError("The list is empty");
     if (people.length > 100) {
       throw new BadRequestError("At most 100 people can be paid at once");
     }
     const lines = await this.buildLines(people, readerSaysThousands);
-    return this.saveDraft(context, lines, "list");
+    return this.saveDraft(context, lines, "list", undefined, sendAt);
   }
 
-  async draftFromMonth(context: ChatContext, month?: string) {
+  async draftFromMonth(context: ChatContext, month?: string, sendAt: Date | null = null) {
     const source = month ?? previousMonth(monthOf(new Date()));
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(source)) {
       throw new BadRequestError("Month must look like 2026-11");
@@ -528,7 +558,7 @@ class PayPlanService {
     }
 
     const lines = await this.buildLines(people);
-    const draft = await this.saveDraft(context, lines, `month ${source}`);
+    const draft = await this.saveDraft(context, lines, `month ${source}`, undefined, sendAt);
     return { ...draft, leftOut: paid.size - onRecord.length };
   }
 
@@ -559,7 +589,7 @@ class PayPlanService {
       throw new BadRequestError("Nobody on that list fits that");
     }
 
-    return this.saveDraft(context, lines, plan.source, plan.expiresAt);
+    return this.saveDraft(context, lines, plan.source, plan.expiresAt, plan.sendAt ?? null);
   }
 
   async findForChat(planId: string, chatId: number): Promise<IPayPlan> {
@@ -670,8 +700,115 @@ class PayPlanService {
     });
   }
 
+  /**
+   * Approves a waiting plan to be sent at its time. The tap is the approval: nothing more is
+   * asked when the time comes.
+   */
+  async schedule(planId: string, chatId: number, userId: number): Promise<IPayPlan> {
+    const plan = Types.ObjectId.isValid(planId)
+      ? await PayPlan.findOneAndUpdate(
+          {
+            _id: planId,
+            chatId,
+            status: PayPlanStatus.DRAFT,
+            expiresAt: { $gt: new Date() },
+            sendAt: { $gt: new Date() },
+          },
+          { $set: { status: PayPlanStatus.SCHEDULED, scheduledBy: userId } },
+          { new: true }
+        ).lean<IPayPlan>()
+      : null;
+    if (plan) return plan;
+
+    const current = await this.findForChat(planId, chatId);
+    if (current.status === PayPlanStatus.SCHEDULED) {
+      throw new BadRequestError("That's already scheduled.");
+    }
+    const hasPassed =
+      current.status === PayPlanStatus.DRAFT &&
+      current.expiresAt > new Date() &&
+      Boolean(current.sendAt);
+    throw new BadRequestError(
+      hasPassed
+        ? "That time has passed, so I haven't scheduled it. Ask me again with a new time."
+        : await this.whyNotWaiting(current)
+    );
+  }
+
+  /** Takes back a scheduled plan that has not been sent yet. */
+  async unschedule(planId: string, chatId: number) {
+    if (!Types.ObjectId.isValid(planId)) return null;
+    return PayPlan.findOneAndUpdate(
+      { _id: planId, chatId, status: PayPlanStatus.SCHEDULED },
+      { $set: { status: PayPlanStatus.CANCELLED } },
+      { new: true }
+    ).lean<IPayPlan>();
+  }
+
+  scheduledPlans(chatId?: number) {
+    return PayPlan.find({
+      status: PayPlanStatus.SCHEDULED,
+      ...(chatId === undefined ? {} : { chatId }),
+    })
+      .sort({ sendAt: 1 })
+      .lean<IPayPlan[]>();
+  }
+
+  /**
+   * Scheduled plans whose time has come, each claimed for this caller alone so that two
+   * servers running side by side during a deploy cannot both send one.
+   */
+  async claimDue(): Promise<IPayPlan[]> {
+    const claimed: IPayPlan[] = [];
+    for (;;) {
+      const plan = await PayPlan.findOneAndUpdate(
+        { status: PayPlanStatus.SCHEDULED, sendAt: { $lte: new Date() } },
+        { $set: { status: PayPlanStatus.STARTING } },
+        { new: true, sort: { sendAt: 1 } }
+      ).lean<IPayPlan>();
+      if (!plan) return claimed;
+      this.starting.add(String(plan._id));
+      claimed.push(plan);
+    }
+  }
+
+  /**
+   * Sends a claimed scheduled plan, with the same checks a tap on Pay runs. When it cannot be
+   * sent it becomes an ordinary waiting plan again, payable for an hour, and the reason is
+   * thrown for the chat.
+   */
+  async startScheduled(plan: IPayPlan): Promise<IPayPlan> {
+    try {
+      const lateBy = Date.now() - (plan.sendAt?.getTime() ?? Date.now());
+      if (lateBy > TOO_LATE_MS) {
+        throw new BadRequestError(
+          "I couldn't send it at its time, and it is too late now to send it without asking."
+        );
+      }
+      return await this.open(plan);
+    } catch (error) {
+      await PayPlan.updateOne(
+        { _id: plan._id },
+        {
+          $set: {
+            status: PayPlanStatus.DRAFT,
+            sendAt: null,
+            expiresAt: new Date(Date.now() + PLAN_LIFETIME_MS),
+            failureReason: error instanceof Error ? error.message : "Unknown error",
+          },
+        }
+      );
+      throw error;
+    } finally {
+      this.starting.delete(String(plan._id));
+    }
+  }
+
   /** What to say when a button is tapped on a plan that is no longer waiting to be paid. */
   async whyNotWaiting(plan: IPayPlan) {
+    if (plan.status === PayPlanStatus.SCHEDULED) {
+      return "This one is scheduled, so it will be sent at its time.";
+    }
     if (plan.status === PayPlanStatus.DRAFT) {
       return "It's been over an hour, so I haven't sent this. Ask me again when you're ready.";
     }
@@ -714,26 +851,7 @@ class PayPlanService {
 
     this.starting.add(String(plan._id));
     try {
-      if (plan.mode !== bachsClient.mode) {
-        throw new BadRequestError(
-          "This one can't be sent any more. Ask me again when you're ready."
-        );
-      }
-      if (payableLines(plan).length === 0) {
-        throw new BadRequestError("Nobody on this one can be paid yet.");
-      }
-
-      const amountsKobo = await this.saveRecords(plan);
-      const { transfer } = await this.openPayRun(plan, amountsKobo);
-
-      const started = await PayPlan.findOneAndUpdate(
-        { _id: plan._id },
-        { $set: { status: PayPlanStatus.PAYING, transfer: transfer._id } },
-        { new: true }
-      ).lean<IPayPlan>();
-      payrollService.processPayRunInBackground(transfer._id);
-
-      return started ?? plan;
+      return await this.open(plan);
     } catch (error) {
       // Back to waiting, so the same button works once the problem is fixed. Tapping again is
       // safe: the pay run key makes a run that did get created resume instead of repeat.
@@ -746,6 +864,30 @@ class PayPlanService {
     } finally {
       this.starting.delete(String(plan._id));
     }
+  }
+
+  /** Opens the pay run of a plan this caller has claimed. Shared by a tap and a schedule. */
+  private async open(plan: IPayPlan): Promise<IPayPlan> {
+    if (plan.mode !== bachsClient.mode) {
+      throw new BadRequestError(
+        "This one can't be sent any more. Ask me again when you're ready."
+      );
+    }
+    if (payableLines(plan).length === 0) {
+      throw new BadRequestError("Nobody on this one can be paid yet.");
+    }
+
+    const amountsKobo = await this.saveRecords(plan);
+    const { transfer } = await this.openPayRun(plan, amountsKobo);
+
+    const started = await PayPlan.findOneAndUpdate(
+      { _id: plan._id },
+      { $set: { status: PayPlanStatus.PAYING, transfer: transfer._id } },
+      { new: true }
+    ).lean<IPayPlan>();
+    payrollService.processPayRunInBackground(transfer._id);
+
+    return started ?? plan;
   }
 
   /** People first paid through this plan, not on the staff list, whose payment landed. */

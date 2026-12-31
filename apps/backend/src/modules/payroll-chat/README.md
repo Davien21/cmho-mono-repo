@@ -73,6 +73,17 @@ list. A different bank account for someone on record replaces the one on record,
 on the card. People paid from a list get a placeholder email (`payroll+<id>@cmho.xyz`) when none
 is given, because Bachs needs one to open an account.
 
+## Payments for later
+
+A request with a day or a time is stored with `sendAt`, and its message carries a Schedule
+button instead of Pay. The tap (by an allowed, unlocked user) is the approval: the plan becomes
+`scheduled` and can be cancelled from its own button until its time. When the time comes
+`claimDue` hands each plan to one server only, and `startScheduled` opens the pay run through
+the same code a Pay tap uses, so the balance, bank details changed since it was shown and
+unfinished payments are all checked again. One that cannot be sent, or is more than six hours
+late, is not sent: the chat is told why and gets it back as an ordinary request with a Pay
+button. Scheduling is allowed before the money is in; the message says how much to top up.
+
 ## Who says what
 
 Anything about money that must be said the same way every time is said by the system in fixed

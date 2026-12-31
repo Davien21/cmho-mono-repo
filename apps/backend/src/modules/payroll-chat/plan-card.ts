@@ -4,6 +4,7 @@ import {
   ITransaction,
   TransactionStatus,
 } from "../transactions/transactions.types";
+import { PAYROLL_TIMEZONE } from "../transactions/transactions.service";
 import { escapeHtml, naira, people } from "./format";
 import {
   HARD_TO_READ,
@@ -73,13 +74,73 @@ const splitIntoMessages = (blocks: string[]) => {
   return messages;
 };
 
+const timeParts = (date: Date, length: "long" | "short") => {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: PAYROLL_TIMEZONE,
+    weekday: length,
+    day: "numeric",
+    month: length,
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).formatToParts(date);
+  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return {
+    day: `${part("weekday")} ${part("day")} ${part("month")}`,
+    time: `${part("hour")}:${part("minute")} ${part("dayPeriod").toLowerCase()}`,
+  };
+};
+
+/** "Friday 2 January at 9:00 am", in Lagos time. */
+export const whenText = (date: Date) => {
+  const { day, time } = timeParts(date, "long");
+  return `${day} at ${time}`;
+};
+
+const whenShort = (date: Date) => {
+  const { day, time } = timeParts(date, "short");
+  return `${day}, ${time}`;
+};
+
+const heading = (plan: IPayPlan) =>
+  plan.sendAt ? `Here's what I'll send on ${whenText(plan.sendAt)}` : "Here's what I'll send";
+
+const toWhom = (plan: IPayPlan) => {
+  const payable = payableLines(plan);
+  const sumKobo = payable.reduce((sum, line) => sum + line.amountKobo, 0);
+  const who = payable.length === 1 ? payable[0].name : people(payable.length);
+  return `${naira(sumKobo)} to ${escapeHtml(who)}`;
+};
+
+export const renderScheduled = (plan: IPayPlan) =>
+  `Scheduled. I'll send ${toWhom(plan)} on ${whenText(plan.sendAt ?? new Date())}.`;
+
+export const renderScheduledItem = (plan: IPayPlan) => {
+  const names = payableLines(plan).map((line) => line.name);
+  const listed =
+    names.length > 1
+      ? `\n${escapeHtml([...names.slice(0, 5), ...andMore(5, names.length)].join(", "))}`
+      : "";
+  return `<b>Scheduled for ${whenText(plan.sendAt ?? new Date())}</b>\n${toWhom(plan)}${listed}`;
+};
+
+export const renderUnscheduled = (plan: IPayPlan) =>
+  `Okay, cancelled. Nothing will be sent on ${whenText(plan.sendAt ?? new Date())}.`;
+
+export const scheduledButtons = (plan: IPayPlan): InlineKeyboard => [
+  [{ text: "Cancel it", callback_data: `unschedule:${plan._id}` }],
+];
+
 export const shortfallLine = (shortKobo: number) =>
   `You don't have enough money to make this payment. Top up at least ${naira(shortKobo)} to continue.`;
 
-const moneyLine = (totals: PlanTotals) => {
-  if (totals.shortKobo > 0) return shortfallLine(totals.shortKobo);
+const moneyLine = (totals: PlanTotals, plan: IPayPlan) => {
+  if (totals.shortKobo > 0 && !plan.sendAt) return shortfallLine(totals.shortKobo);
   const charges = `${naira(totals.chargesKobo)} bank ${totals.payCount === 1 ? "charge" : "charges"}`;
-  return `${charges} · Balance ${naira(totals.availableKobo)}`;
+  // A payment for later can be approved before the money is in, so it is a reminder here.
+  return totals.shortKobo > 0
+    ? `${charges} · Balance today ${naira(totals.availableKobo)}\nTop up at least ${naira(totals.shortKobo)} before then, or it won't be sent.`
+    : `${charges} · Balance ${naira(totals.availableKobo)}`;
 };
 
 const cantPayBlock = (plan: IPayPlan) => {
@@ -153,9 +214,9 @@ export const renderPlanSummary = (plan: IPayPlan, totals: PlanTotals) => {
   ].filter(Boolean);
 
   return [
-    "<b>Here's what I'll send</b>",
+    `<b>${heading(plan)}</b>`,
     `${people(payable.length)} · ${naira(totals.salariesKobo)}`,
-    moneyLine(totals),
+    moneyLine(totals, plan),
     ...(flags.length > 0 ? [flags.join(" · ")] : []),
     "Everyone is listed in the PDF.",
     ...(plan.mode === "sandbox" ? [TEST_MODE] : []),
@@ -171,7 +232,7 @@ export const renderPlan = (
   const blocks: string[] = [];
 
   if (payable.length > 0) {
-    blocks.push("<b>Here's what I'll send</b>");
+    blocks.push(`<b>${heading(plan)}</b>`);
     payable.forEach((line, index) => {
       const number = payable.length > 1 ? `${index + 1}. ` : "";
       const rows = [`${number}${escapeHtml(line.name)} · ${naira(line.amountKobo)}`];
@@ -190,7 +251,7 @@ export const renderPlan = (
       payable.length > 1
         ? `${people(payable.length)} · ${naira(totals.salariesKobo)}\n`
         : "";
-    blocks.push(`${sum}${moneyLine(totals)}`);
+    blocks.push(`${sum}${moneyLine(totals, plan)}`);
   }
   if (plan.mode === "sandbox") blocks.push(TEST_MODE);
 
@@ -203,6 +264,17 @@ export const planButtons = (
 ): InlineKeyboard | undefined => {
   if (totals.payCount === 0) return undefined;
   const cancel = { text: "Cancel", callback_data: `cancel:${plan._id}` };
+  if (plan.sendAt) {
+    return [
+      [
+        {
+          text: `Schedule for ${whenShort(plan.sendAt)}`,
+          callback_data: `schedule:${plan._id}`,
+        },
+      ],
+      [cancel],
+    ];
+  }
   if (totals.shortKobo > 0) return [[cancel]];
 
   // The amount on the button is what the people receive. The charge is on the card.

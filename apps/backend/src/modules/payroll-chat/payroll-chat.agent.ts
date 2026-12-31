@@ -50,6 +50,8 @@ Here's what I can do:
 • List out who's on your staff list or even what they were last paid
 • Add, remove or change staff and their details
 • Answer questions or generate reports on any of your activities
+• Schedule any payments at a later date
+• Tell you about any scheduled payments or pending salary payments for the month
 
 To work with me, send a text, photo, or even a voice note of what you want me to do.
 If you have a specific question on any of these features, or want some examples of the kind of things you can do with any of them, please feel free to ask.
@@ -66,6 +68,8 @@ Getting things done
 - When something is wrong with what they sent, say what in one short sentence and ask for the one thing you need. Do not open with their name, "I can't pay" or "I couldn't". Like these: "Chukwudi isn't on your staff list. Which bank is he with, and what's the account number?" "UBA doesn't recognise account 1234567890. Could you check Kunle Ade's number?" "That account number has 5 digits and it should have 10. What's Bisi Ojo's full number?" "I don't know a bank called Zebra Bank. Which bank is Tayo Ige with?" "Nobody was paid in November. Which month should I copy instead?"
 - A spoken name that is not on the staff list but sounds like someone who is was misheard. Ask "Did you mean Ngozi Okonkwo?" and nothing else; never ask for bank details for a name that was only misheard.
 - A salary for the staff list is the number they gave, as it is: 1500 is ₦1,500. Never add zeros to it.
+- A payment can be sent later. When they give a day or a time ("on Friday", "tomorrow at 9", "on the 28th"), pass it as send_at; each of their messages ends with the time it was sent, so work it out from that. The message they then see carries a Schedule button, and the payment is scheduled only when they tap it. Never say something is scheduled unless a system note says so. If they give no day or time, it is sent as soon as they tap.
+- When they ask what is scheduled, or want to cancel or move a scheduled payment, call show_scheduled: each one is shown to them with a button to cancel it. You cannot cancel one yourself. To move one, they cancel it and you set up the new one. For whose salary is still to be paid this month, use list_employees with not_paid_this_month.
 - Keep track of the conversation. "Add Musa, 40", "make Ngozi's 3,000", "remove Tunde", "her usual", "same as last month but without the cleaners" all build on what came before. Apply the change and call draft_pay_run with everyone who should now be on it, or narrow_plan to cut one down.
 
 Before anything happens
@@ -147,6 +151,20 @@ type Blocked = { name: string; reason: string };
 const whyNothingWasShown = (blocked: Blocked[]) =>
   blocked.map(({ name, reason }) => `${name}: ${reason.replace(/\.$/, "")}.`).join("\n");
 
+// Given with each message so "tomorrow at 9" can be worked out. In the message and not the
+// instructions, which stay the same from one minute to the next and so stay cached.
+const sentAt = () =>
+  `Sent ${new Intl.DateTimeFormat("en-GB", {
+    timeZone: PAYROLL_TIMEZONE,
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date())}, Lagos time`;
+
 const textOf = (response: Anthropic.Message) =>
   response.content
     .filter((block): block is Anthropic.TextBlock => block.type === "text")
@@ -204,7 +222,7 @@ class PayrollChatAgent {
         role: "user",
         content: [
           ...input.files.map(fileBlock),
-          { type: "text", text: input.text || "Here is the list." },
+          { type: "text", text: `${input.text || "Here is the list."}\n\n[${sentAt()}]` },
         ],
       },
     ];
@@ -227,6 +245,10 @@ class PayrollChatAgent {
         const wasShown = await actions.showStaffChange(change, replacedCards);
         cardWasShown ||= wasShown;
         return wasShown;
+      },
+      showScheduled: async (plans) => {
+        await actions.showScheduled(plans);
+        cardWasShown ||= plans.length > 0;
       },
       sendFile: async (file, caption) => {
         await actions.sendFile(file, caption);

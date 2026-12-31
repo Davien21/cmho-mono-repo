@@ -7,6 +7,8 @@ type ObjectId = mongoose.Types.ObjectId;
 
 export enum PayPlanStatus {
   DRAFT = "draft",
+  /** Approved with a tap, to be sent by the server at `sendAt`. */
+  SCHEDULED = "scheduled",
   STARTING = "starting",
   PAYING = "paying",
   DONE = "done",
@@ -54,6 +56,9 @@ export interface IPayPlan {
   /** Staff paid an amount other than their salary, whom the user was asked about. */
   salaryAsked?: ObjectId[];
   expiresAt: Date;
+  /** Set when the user asked for this to be sent later instead of on the tap. */
+  sendAt?: Date | null;
+  scheduledBy?: number | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -109,6 +114,8 @@ const payPlanSchema = new Schema<IPayPlan>(
     addAsked: { type: [Schema.Types.ObjectId], default: [] },
     salaryAsked: { type: [Schema.Types.ObjectId], default: [] },
     expiresAt: { type: Date, required: true },
+    sendAt: { type: Date, default: null },
+    scheduledBy: { type: Number, default: null },
   },
   { timestamps: true }
 );

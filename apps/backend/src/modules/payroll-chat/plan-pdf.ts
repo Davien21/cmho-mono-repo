@@ -81,7 +81,18 @@ export const renderPlanPdf = (plan: IPayPlan, totals: PlanTotals): Promise<Buffe
       timeStyle: "short",
     }).format(new Date());
 
-    doc.fillColor(INK).font("Helvetica-Bold").fontSize(18).text("Pay plan", MARGIN, MARGIN);
+    const sendAt = plan.sendAt
+      ? new Intl.DateTimeFormat("en-GB", {
+          timeZone: PAYROLL_TIMEZONE,
+          dateStyle: "full",
+          timeStyle: "short",
+        }).format(plan.sendAt)
+      : null;
+    doc
+      .fillColor(INK)
+      .font("Helvetica-Bold")
+      .fontSize(18)
+      .text(sendAt ? `Payment list for ${sendAt}` : "Payment list", MARGIN, MARGIN);
     doc
       .font("Helvetica")
       .fontSize(10)

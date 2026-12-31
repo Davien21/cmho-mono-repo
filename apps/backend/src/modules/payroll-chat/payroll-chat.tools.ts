@@ -25,6 +25,7 @@ import payPlanService, {
   PlanTotals,
 } from "./pay-plan.service";
 import { naira, people } from "./format";
+import { whenText } from "./plan-card";
 import { Report, renderReportPdf } from "./report-pdf";
 import { IStaffChange, readyItems } from "./staff-change.model";
 import staffChangeService, { StaffChangeRequest } from "./staff-change.service";
@@ -43,11 +44,19 @@ export interface ChatActions {
    * none of them can be made, and so nothing was shown.
    */
   showStaffChange(change: IStaffChange, replacedCards: number[]): Promise<boolean>;
+  /** Shows each scheduled payment of this chat with its Cancel button. */
+  showScheduled(plans: IPayPlan[]): Promise<void>;
   /** Sends the user a file, such as a report, with a line of text under it. */
   sendFile(file: { name: string; data: Buffer }, caption: string): Promise<void>;
 }
 
 type Args = Record<string, any>;
+
+const SEND_AT = {
+  type: "string",
+  description:
+    "Only when they ask for it to be sent later: the date and time in Lagos as YYYY-MM-DDTHH:MM, worked out from the time given with their message. A day with no time means 09:00. Leave out to send as soon as they tap.",
+} as const;
 
 const MONTH = {
   type: "string",
@@ -94,6 +103,12 @@ export const tools: Anthropic.Tool[] = [
       type: "object",
       properties: { month: MONTH, employee_name: { type: "string" } },
     },
+  },
+  {
+    name: "show_scheduled",
+    description:
+      "The payments that are scheduled to be sent later. Those scheduled from this chat are shown to the user, each with a button to cancel it. Use it when they ask what is scheduled, or want to cancel or change a scheduled payment: only their tap on that button cancels one.",
+    input_schema: { type: "object", properties: {} },
   },
   {
     name: "send_report",
@@ -203,6 +218,7 @@ export const tools: Anthropic.Tool[] = [
           description:
             "Your reading of the list: true when it writes amounts in thousands of naira, so 50 means ₦50,000. The system checks this against salaries on record and may decide differently for a row; the plan it returns shows the amounts it settled on.",
         },
+        send_at: SEND_AT,
         nothing_to_add: NOTHING_TO_ADD,
       },
       required: ["people", "amounts_in_thousands", "nothing_to_add"],
@@ -214,7 +230,7 @@ export const tools: Anthropic.Tool[] = [
       "Makes a pay plan that pays each person on the staff list what they were paid in an earlier month, and shows it with a Pay button. Without `month` it uses last month. People paid that month who are not staff are left out.",
     input_schema: {
       type: "object",
-      properties: { month: MONTH, nothing_to_add: NOTHING_TO_ADD },
+      properties: { month: MONTH, send_at: SEND_AT, nothing_to_add: NOTHING_TO_ADD },
       required: ["nothing_to_add"],
     },
   },
@@ -273,6 +289,13 @@ const summarisePlan = (plan: IPayPlan, totals: ShownPlan) => {
   return {
     plan_id: String(plan._id),
     shown_to_user: wasShown,
+    ...(plan.sendAt
+      ? {
+          to_be_sent_on: whenText(plan.sendAt),
+          not_scheduled_yet:
+            "It is scheduled only when they tap the Schedule button under the message, and the system then says so itself.",
+        }
+      : {}),
     ...(wasShown
       ? {}
       : totals.said
@@ -558,6 +581,29 @@ const staffReport = async (): Promise<ReportFile> => {
   };
 };
 
+const showScheduled = async (context: ChatContext, actions: ChatActions) => {
+  const all = await payPlanService.scheduledPlans();
+  const here = all.filter((plan) => plan.chatId === context.chatId);
+  await actions.showScheduled(here);
+
+  const describe = (plan: IPayPlan) => {
+    const payable = payableLines(plan);
+    return {
+      to_be_sent_on: plan.sendAt ? whenText(plan.sendAt) : "",
+      people: payable.length,
+      amount: naira(payable.reduce((sum, line) => sum + line.amountKobo, 0)),
+      names: payable.slice(0, 20).map((line) => line.name),
+    };
+  };
+  return {
+    shown_to_user_with_cancel_buttons: here.map(describe),
+    scheduled_by_others_from_their_own_chat: all
+      .filter((plan) => plan.chatId !== context.chatId)
+      .map(describe),
+    ...(all.length === 0 ? { nothing_is_scheduled: true } : {}),
+  };
+};
+
 const sendReport = async (args: Args, actions: ChatActions) => {
   const { name, caption, report } =
     args.kind === "staff" ? await staffReport() : await paymentsReport(args);
@@ -625,7 +671,8 @@ const draftPayRun = async (args: Args, context: ChatContext, actions: ChatAction
   const { plan, replacedCards } = await payPlanService.draftFromList(
     context,
     people,
-    Boolean(args.amounts_in_thousands)
+    Boolean(args.amounts_in_thousands),
+    payPlanService.sendTime(args.send_at)
   );
   const totals = await actions.showPlan(plan, { replacedCards });
 
@@ -651,7 +698,8 @@ const draftPayRun = async (args: Args, context: ChatContext, actions: ChatAction
 const draftFromMonth = async (args: Args, context: ChatContext, actions: ChatActions) => {
   const { plan, replacedCards, leftOut } = await payPlanService.draftFromMonth(
     context,
-    args.month ? String(args.month) : undefined
+    args.month ? String(args.month) : undefined,
+    payPlanService.sendTime(args.send_at)
   );
   const totals = await actions.showPlan(plan, { replacedCards });
   return {
@@ -701,6 +749,13 @@ export const cardSaysItAll = (
   args: Args,
   result: Record<string, unknown>
 ) => {
+  // Each scheduled payment was shown with its own button, which answers the question.
+  if (name === "show_scheduled") {
+    return (
+      !isEmpty(result.shown_to_user_with_cancel_buttons) &&
+      isEmpty(result.scheduled_by_others_from_their_own_chat)
+    );
+  }
   if (args.nothing_to_add !== true || result.shown_to_user !== true) return false;
   if (name === "propose_staff_changes") {
     return isEmpty(result.cannot_do) && isEmpty(result.notes);
@@ -722,6 +777,8 @@ export const runTool = async (
       return listEmployees(args);
     case "get_payments":
       return getPayments(args);
+    case "show_scheduled":
+      return showScheduled(context, actions);
     case "send_report":
       return sendReport(args, actions);
     case "propose_staff_changes":
