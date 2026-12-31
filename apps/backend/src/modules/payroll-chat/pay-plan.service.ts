@@ -22,9 +22,10 @@ import payrollService, {
 import { Transfer } from "../transfers/transfers.model";
 import { resolveWrittenAmounts } from "./amount-units";
 import { freshBalance } from "./balance";
-import { naira } from "./format";
+import { dayText, naira, people, whenText } from "./format";
 import { matchBank, matchEmployee, isSameName, namesOverlap, nameTokens } from "./matching";
 import {
+  ALSO_SCHEDULED,
   ONE_NAME_ONLY,
   HARD_TO_READ,
   HELD_UNDER,
@@ -61,9 +62,46 @@ const MONGO_DUPLICATE_KEY = 11000;
 export interface SendWhen {
   sendAt: Date | null;
   repeat: Repeat | null;
+  /** How many payments a repeat makes in all. Null: until it is stopped. */
+  times: number | null;
 }
 
-const NOW: SendWhen = { sendAt: null, repeat: null };
+const NOW: SendWhen = { sendAt: null, repeat: null, times: null };
+const MOST_REPEATS = 520;
+const BANK_CHANGED_SINCE_APPROVED = "Bank details changed since this was approved";
+
+/** Null means any chat: an owner may act on a payment someone else scheduled. */
+type InChat = number | null;
+const inChat = (chatId: InChat) => (chatId === null ? {} : { chatId });
+
+const sameAccountOrPerson = (a: IPayPlanLine, b: IPayPlanLine) =>
+  a.employee && b.employee
+    ? String(a.employee) === String(b.employee)
+    : Boolean(a.bank && b.bank && isSameAccount(a.bank, b.bank));
+
+// A newer request never replaces a scheduled one, so both would go out: said under the person.
+// A payment to send now is only held up to one of the same amount; anything else scheduled for
+// that person (a standing salary, say) is not what is being paid early.
+const alsoScheduledNotes = (
+  line: IPayPlanLine,
+  scheduled: IPayPlan[],
+  { exceptPlanId, sameAmountOnly }: { exceptPlanId?: unknown; sameAmountOnly: boolean }
+) =>
+  scheduled.flatMap((other) => {
+    if (!other.sendAt || String(other._id) === String(exceptPlanId)) return [];
+    const theirs = payableLines(other).find((one) => sameAccountOrPerson(line, one));
+    if (!theirs || (sameAmountOnly && theirs.amountKobo !== line.amountKobo)) return [];
+    const when = other.repeat
+      ? `${other.repeat === "weekly" ? "every week" : "every month"}, next on ${whenText(other.sendAt)}`
+      : `on ${whenText(other.sendAt)}`;
+    return [`${ALSO_SCHEDULED}${naira(theirs.amountKobo)} ${when}`];
+  });
+
+export interface PaidSince {
+  name: string;
+  amountKobo: number;
+  paidAt: Date;
+}
 
 // Lagos keeps one offset all year, so its wall clock is UTC moved by that offset.
 const lagosClock = (date: Date) => new Date(date.getTime() + LAGOS_UTC_OFFSET_HOURS * HOUR_MS);
@@ -97,6 +135,8 @@ const STAFF_POSITION = "Staff";
 export interface ChatContext {
   chatId: number;
   userId: number;
+  /** Named in TELEGRAM_ALLOWED_USER_IDS: may see and stop what others have scheduled. */
+  isOwner?: boolean;
 }
 
 export interface ListedPerson {
@@ -460,14 +500,16 @@ class PayPlanService {
 
   private async buildLines(
     listed: ListedPerson[],
-    readerSaysThousands = false
+    readerSaysThousands = false,
+    isForLater = false
   ): Promise<IPayPlanLine[]> {
     const mode = bachsClient.mode;
-    const [employees, unfinished, paidToday, paidThisMonth] = await Promise.all([
+    const [employees, unfinished, paidToday, paidThisMonth, scheduled] = await Promise.all([
       Employee.find({ isDeleted: { $ne: true } }).lean<IEmployee[]>(),
       transactionsService.getUnfinishedPayments(mode),
       paidByEmployee(todayRange(), SENT_OR_ON_ITS_WAY),
       paidByEmployee(monthOf(new Date()), SENT_OR_ON_ITS_WAY),
+      this.scheduledPlans(),
     ]);
     const unfinishedById = new Map(
       unfinished.map((tx) => [String((tx.employee as any)?._id ?? tx.employee), tx])
@@ -654,6 +696,8 @@ class PayPlanService {
         );
       }
 
+      line.notes.push(...alsoScheduledNotes(line, scheduled, { sameAmountOnly: !isForLater }));
+
       if (!employee) return;
 
       const id = String(employee._id);
@@ -722,6 +766,7 @@ class PayPlanService {
       expiresAt,
       sendAt: when.sendAt,
       repeat: when.sendAt ? when.repeat : null,
+      repeatTimes: when.sendAt && when.repeat ? when.times : null,
     });
 
     return {
@@ -756,16 +801,27 @@ class PayPlanService {
   }
 
   /** When to send, and how often after that, as the model passed them. */
-  sendWhen(lagosTime: unknown, repeat: unknown): SendWhen {
+  sendWhen(lagosTime: unknown, repeat: unknown, repeatTimes?: unknown): SendWhen {
     const sendAt = this.sendTime(lagosTime);
-    if (repeat === undefined || repeat === null || repeat === "") return { sendAt, repeat: null };
+    const isOnce = repeat === undefined || repeat === null || repeat === "";
+    const hasTimes = repeatTimes !== undefined && repeatTimes !== null && repeatTimes !== "";
+    if (isOnce && hasTimes) {
+      throw new BadRequestError("repeat_times needs repeat: every week or every month");
+    }
+    if (isOnce) return { sendAt, repeat: null, times: null };
     if (repeat !== "weekly" && repeat !== "monthly") {
       throw new BadRequestError("A payment can repeat every week or every month");
     }
     if (!sendAt) {
       throw new BadRequestError("A repeating payment needs the day and time of the first one");
     }
-    return { sendAt, repeat };
+    const times = hasTimes ? Number(repeatTimes) : null;
+    if (times !== null && !(Number.isInteger(times) && times >= 2 && times <= MOST_REPEATS)) {
+      throw new BadRequestError(
+        "repeat_times is the number of payments in all, 2 or more. For a single payment leave repeat out."
+      );
+    }
+    return { sendAt, repeat, times };
   }
 
   async draftFromList(
@@ -778,7 +834,7 @@ class PayPlanService {
     if (people.length > 100) {
       throw new BadRequestError("At most 100 people can be paid at once");
     }
-    const lines = await this.buildLines(people, readerSaysThousands);
+    const lines = await this.buildLines(people, readerSaysThousands, Boolean(when.sendAt));
     return this.saveDraft(context, lines, "list", undefined, when);
   }
 
@@ -821,7 +877,7 @@ class PayPlanService {
       );
     }
 
-    const lines = await this.buildLines(people);
+    const lines = await this.buildLines(people, false, Boolean(when.sendAt));
     const draft = await this.saveDraft(context, lines, `month ${source}`, undefined, when);
     return { ...draft, leftOut: paid.size - onRecord.length };
   }
@@ -856,12 +912,13 @@ class PayPlanService {
     return this.saveDraft(context, lines, plan.source, plan.expiresAt, {
       sendAt: plan.sendAt ?? null,
       repeat: plan.repeat ?? null,
+      times: plan.repeatTimes ?? null,
     });
   }
 
-  async findForChat(planId: string, chatId: number): Promise<IPayPlan> {
+  async findForChat(planId: string, chatId: InChat): Promise<IPayPlan> {
     const plan = Types.ObjectId.isValid(planId)
-      ? await PayPlan.findOne({ _id: planId, chatId }).lean<IPayPlan>()
+      ? await PayPlan.findOne({ _id: planId, ...inChat(chatId) }).lean<IPayPlan>()
       : null;
     if (!plan) throw new BadRequestError(NOT_FOUND);
     return plan;
@@ -1079,27 +1136,84 @@ class PayPlanService {
     );
   }
 
-  /** Takes back a scheduled plan that has not been sent yet. */
-  async unschedule(planId: string, chatId: number) {
+  /**
+   * Takes back a scheduled plan that has not been sent yet. The button of a repeating payment
+   * outlives the one it was drawn for, so a tap on an earlier one stops what is left of the
+   * series: `earlierWentOut` is then true.
+   */
+  async unschedule(planId: string, chatId: InChat) {
     if (!Types.ObjectId.isValid(planId)) return null;
-    return PayPlan.findOneAndUpdate(
-      { _id: planId, chatId, status: PayPlanStatus.SCHEDULED },
-      { $set: { status: PayPlanStatus.CANCELLED } },
+    const cancel = { $set: { status: PayPlanStatus.CANCELLED } };
+    const own = await PayPlan.findOneAndUpdate(
+      { _id: planId, ...inChat(chatId), status: PayPlanStatus.SCHEDULED },
+      cancel,
       { new: true }
     ).lean<IPayPlan>();
+    if (own) return { plan: own, earlierWentOut: false };
+
+    const tapped = await PayPlan.findOne({ _id: planId, ...inChat(chatId) }).lean<IPayPlan>();
+    if (!tapped?.series) return null;
+    // Order matters: one being sent right now is told not to set up the next, then the next
+    // is cancelled if it already exists. `scheduleNext` checks in the opposite order.
+    const beingSent = await PayPlan.updateMany(
+      { series: tapped.series, status: PayPlanStatus.STARTING, repeat: { $ne: null } },
+      { $set: { repeat: null } }
+    );
+    const next = await PayPlan.findOneAndUpdate(
+      { series: tapped.series, status: PayPlanStatus.SCHEDULED },
+      cancel,
+      { new: true }
+    ).lean<IPayPlan>();
+    if (!next && beingSent.modifiedCount === 0) return null;
+    return { plan: next ?? tapped, earlierWentOut: true };
+  }
+
+  /** The payment of a repeating series that is still to come, found from any one of it. */
+  async comingOfSeries(planId: string, chatId: InChat) {
+    if (!Types.ObjectId.isValid(planId)) return null;
+    const tapped = await PayPlan.findOne({ _id: planId, ...inChat(chatId) })
+      .select("series")
+      .lean<IPayPlan>();
+    if (!tapped?.series) return null;
+    return PayPlan.findOne({
+      series: tapped.series,
+      status: PayPlanStatus.SCHEDULED,
+    }).lean<IPayPlan>();
+  }
+
+  /** A plan claimed for sending goes back to wait for the next pass. */
+  async putBack(planId: unknown) {
+    this.starting.delete(String(planId));
+    await PayPlan.updateOne(
+      { _id: planId, status: PayPlanStatus.STARTING },
+      { $set: { status: PayPlanStatus.SCHEDULED } }
+    );
+  }
+
+  /** A plan claimed for sending that must not go out after all. Nothing follows it. */
+  async dropClaimed(planId: unknown, reason: string) {
+    this.starting.delete(String(planId));
+    await PayPlan.updateOne(
+      { _id: planId, status: PayPlanStatus.STARTING },
+      { $set: { status: PayPlanStatus.CANCELLED, repeat: null, failureReason: reason } }
+    );
   }
 
   /** Moves a scheduled plan to another time. A repeating one keeps its rhythm from there. */
-  async move(planId: string, chatId: number, sendAt: Date) {
+  async move(planId: string, chatId: InChat, sendAt: Date) {
     if (!Types.ObjectId.isValid(planId)) return null;
     const fromNow = sendAt.getTime() - Date.now();
     if (!(fromNow >= SOONEST_SEND_MS && fromNow <= LATEST_SEND_MS)) return null;
-    const plan = await PayPlan.findOne({ _id: planId, chatId, status: PayPlanStatus.SCHEDULED })
+    const plan = await PayPlan.findOne({
+      _id: planId,
+      ...inChat(chatId),
+      status: PayPlanStatus.SCHEDULED,
+    })
       .select("repeat")
       .lean<IPayPlan>();
     if (!plan) return null;
     return PayPlan.findOneAndUpdate(
-      { _id: planId, chatId, status: PayPlanStatus.SCHEDULED },
+      { _id: planId, ...inChat(chatId), status: PayPlanStatus.SCHEDULED },
       {
         $set: {
           sendAt,
@@ -1122,11 +1236,11 @@ class PayPlanService {
   }
 
   /** Leaves out the coming one of a repeating plan and waits for the one after. */
-  async skip(planId: string, chatId: number) {
+  async skip(planId: string, chatId: InChat) {
     if (!Types.ObjectId.isValid(planId)) return null;
     const plan = await PayPlan.findOne({
       _id: planId,
-      chatId,
+      ...inChat(chatId),
       status: PayPlanStatus.SCHEDULED,
       repeat: { $ne: null },
     }).lean<IPayPlan>();
@@ -1169,6 +1283,7 @@ class PayPlanService {
   private async scheduleNext(plan: IPayPlan) {
     const series = plan.series ?? plan._id;
     const occurrence = (plan.occurrence ?? 0) + 1;
+    if (plan.repeatTimes && occurrence >= plan.repeatTimes) return;
     // Everyone approved at the start stays in the series. Someone left out of one turn (a
     // payment not finished, say) is looked at afresh for the next.
     const everyone = (plan.occurrence ?? 0) === 0 ? payableLines(plan) : plan.lines;
@@ -1187,11 +1302,20 @@ class PayPlanService {
         scheduledAt: new Date(),
         repeat: plan.repeat,
         repeatDay: plan.repeatDay,
+        repeatTimes: plan.repeatTimes ?? null,
         series,
         occurrence,
       });
     } catch (error) {
       if ((error as { code?: number }).code !== MONGO_DUPLICATE_KEY) throw error;
+    }
+    // "Stop repeating" tapped while this one was being claimed: the one just set up goes too.
+    const current = await PayPlan.findById(plan._id).select("repeat").lean<IPayPlan>();
+    if (!current?.repeat) {
+      await PayPlan.updateOne(
+        { series, occurrence, status: PayPlanStatus.SCHEDULED },
+        { $set: { status: PayPlanStatus.CANCELLED } }
+      );
     }
   }
 
@@ -1233,10 +1357,10 @@ class PayPlanService {
         fresh.blockedReason = "No bank details on record";
         return fresh;
       }
+      // Never followed to an account nobody approved here: a Pay tap refuses the same change.
       if (line.bank && !isSameAccount(employee.bank, line.bank)) {
-        fresh.notes.push(
-          `⚠️ Bank details changed since last time, now ${employee.bank.bank_name} ••${employee.bank.account_number.slice(-4)}`
-        );
+        fresh.blockedReason = BANK_CHANGED_SINCE_APPROVED;
+        return fresh;
       }
       fresh.bank = employee.bank;
 
@@ -1252,6 +1376,101 @@ class PayPlanService {
 
     await PayPlan.updateOne({ _id: plan._id }, { $set: { lines } });
     return { ...plan, lines };
+  }
+
+  /**
+   * People on a scheduled plan who were sent the same amount after its message was drawn, by
+   * anything other than this plan's own series. The checks made for the message are that old.
+   */
+  async paidSince(plan: IPayPlan): Promise<PaidSince[]> {
+    const lines = payableLines(plan);
+    const accounts = lines
+      .filter((line) => !line.employee && line.bank)
+      .map((line) => ({
+        "bank.bank_code": line.bank!.bank_code,
+        "bank.account_number": line.bank!.account_number,
+      }));
+    const onRecord = accounts.length
+      ? await Employee.find({ $or: accounts }).select("bank").lean<IEmployee[]>()
+      : [];
+    const idsOf = (line: IPayPlanLine) =>
+      line.employee
+        ? [String(line.employee)]
+        : onRecord
+            .filter((e) => e.bank && line.bank && isSameAccount(e.bank, line.bank))
+            .map((e) => String(e._id));
+    const ids = [...new Set(lines.flatMap(idsOf))];
+    if (ids.length === 0) return [];
+
+    const ownRuns = plan.series
+      ? (await PayPlan.find({ series: plan.series }).select("transfer").lean<IPayPlan[]>())
+          .map((one) => one.transfer)
+          .filter(Boolean)
+      : [];
+    const payments = await Transaction.find({
+      employee: { $in: ids },
+      status: { $in: SENT_OR_ON_ITS_WAY },
+      createdAt: { $gt: plan.createdAt },
+      "providerMeta.mode": bachsClient.mode,
+      transfer: { $nin: ownRuns },
+    })
+      .select("employee amountInKobo createdAt")
+      .sort({ _id: 1 })
+      .lean<{ employee: unknown; amountInKobo: number; createdAt: Date }[]>();
+
+    return lines.flatMap((line) => {
+      const theirs = idsOf(line);
+      const payment = payments.find(
+        (tx) => theirs.includes(String(tx.employee)) && tx.amountInKobo === line.amountKobo
+      );
+      return payment
+        ? [{ name: line.name, amountKobo: line.amountKobo, paidAt: payment.createdAt }]
+        : [];
+    });
+  }
+
+  /**
+   * The plan with what is true now about other scheduled payments to the same people, in
+   * place of what was noted when its message was drawn. For the reminder; nothing is saved.
+   */
+  async withScheduledNotes(plan: IPayPlan): Promise<IPayPlan> {
+    const scheduled = await this.scheduledPlans();
+    const lines = plan.lines.map((line) => ({
+      ...line,
+      notes: [
+        ...line.notes.filter((note) => !note.startsWith(ALSO_SCHEDULED)),
+        ...(line.blockedReason
+          ? []
+          : alsoScheduledNotes(line, scheduled, { exceptPlanId: plan._id, sameAmountOnly: false })),
+      ],
+    }));
+    return { ...plan, lines };
+  }
+
+  /** Refuses a scheduled plan that would pay someone a second time, and marks who. */
+  private async refuseIfPaidSince(plan: IPayPlan) {
+    const paid = await this.paidSince(plan);
+    if (paid.length === 0) return;
+
+    const noteFor = (line: IPayPlanLine) => {
+      const one = paid.find((p) => p.name === line.name && p.amountKobo === line.amountKobo);
+      return one ? `${PAID_TODAY}${naira(one.amountKobo)} on ${dayText(one.paidAt)}` : null;
+    };
+    const lines = plan.lines.map((line) => {
+      const note = line.blockedReason ? null : noteFor(line);
+      return note && !line.notes.includes(note) ? { ...line, notes: [...line.notes, note] } : line;
+    });
+    await PayPlan.updateOne({ _id: plan._id }, { $set: { lines } });
+
+    const [first] = paid;
+    throw new BadRequestError(
+      paid.length === 1
+        ? `${first.name} was already paid ${naira(first.amountKobo)} on ${dayText(first.paidAt)}, after this was scheduled, so I haven't sent it.`
+        : `${people(paid.length)} on it were already paid the same amounts after this was scheduled (${paid
+            .slice(0, 3)
+            .map((p) => p.name)
+            .join(", ")}${paid.length > 3 ? ` and ${paid.length - 3} more` : ""}), so I haven't sent it.`
+    );
   }
 
   scheduledPlans(chatId?: number) {
@@ -1300,6 +1519,7 @@ class PayPlanService {
           "I couldn't send it at its time, and it is too late now to send it without asking."
         );
       }
+      await this.refuseIfPaidSince(due);
       return await this.open(due);
     } catch (error) {
       await PayPlan.updateOne(

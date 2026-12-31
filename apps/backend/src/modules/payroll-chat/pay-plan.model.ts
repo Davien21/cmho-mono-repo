@@ -72,6 +72,8 @@ export interface IPayPlan {
   repeat?: Repeat | null;
   /** For a monthly repeat: the day of the month asked for, kept through shorter months. */
   repeatDay?: number | null;
+  /** How many payments the series makes in all. Not set: it repeats until it is stopped. */
+  repeatTimes?: number | null;
   /** The first plan of a repeating payment, shared by every later one. */
   series?: ObjectId | null;
   occurrence?: number;
@@ -137,6 +139,7 @@ const payPlanSchema = new Schema<IPayPlan>(
     reminderSent: { type: Boolean, default: false },
     repeat: { type: String, enum: ["weekly", "monthly", null], default: null },
     repeatDay: { type: Number, default: null },
+    repeatTimes: { type: Number, default: null },
     series: { type: Schema.Types.ObjectId, default: null },
     occurrence: { type: Number, default: 0 },
   },

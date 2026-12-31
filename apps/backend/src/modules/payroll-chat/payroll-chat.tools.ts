@@ -45,7 +45,7 @@ export interface ChatActions {
    * none of them can be made, and so nothing was shown.
    */
   showStaffChange(change: IStaffChange, replacedCards: number[]): Promise<boolean>;
-  /** Shows each scheduled payment of this chat with its Cancel button. */
+  /** Shows each scheduled payment with its Cancel button: this chat's, and for an owner everyone's. */
   showScheduled(plans: IPayPlan[]): Promise<void>;
   /** Asks the user, with a button, whether to move a scheduled payment to another time. */
   askToMove(plan: IPayPlan, to: Date): Promise<void>;
@@ -66,6 +66,12 @@ const REPEAT = {
   enum: ["weekly", "monthly"],
   description:
     "Only when they ask for it to be sent again and again: every week or every month. send_at is then the first time it goes out, and it repeats on that weekday or that day of the month, at that time.",
+} as const;
+
+const REPEAT_TIMES = {
+  type: "integer",
+  description:
+    "Only with repeat, and only when they say how many times or until when (\"for the next 3 weeks\", \"until March\"): the number of payments in all, the first one included. Leave out and it repeats until they stop it.",
 } as const;
 
 const MONTH = {
@@ -117,7 +123,7 @@ export const tools: Anthropic.Tool[] = [
   {
     name: "show_scheduled",
     description:
-      "The payments that are scheduled to be sent later, repeating ones included. With show_to_user true, those scheduled from this chat are shown to the user, each with buttons to cancel it, or to skip the next one or stop a repeating one: use that when they ask what is scheduled or want to cancel, skip or stop one. Only their tap does it. With show_to_user false nothing is shown: use that when you only need a plan_id, for move_scheduled.",
+      "The payments that are scheduled to be sent later, repeating ones included. With show_to_user true, those the user may stop (scheduled from this chat, and for an owner by anyone) are shown to the user, each with buttons to cancel it, or to skip the next one or stop a repeating one: use that when they ask what is scheduled or want to cancel, skip or stop one. Only their tap does it. With show_to_user false nothing is shown: use that when you only need a plan_id, for move_scheduled.",
     input_schema: {
       type: "object",
       properties: { show_to_user: { type: "boolean" } },
@@ -244,6 +250,7 @@ export const tools: Anthropic.Tool[] = [
         },
         send_at: SEND_AT,
         repeat: REPEAT,
+        repeat_times: REPEAT_TIMES,
         nothing_to_add: NOTHING_TO_ADD,
       },
       required: ["people", "amounts_in_thousands", "nothing_to_add"],
@@ -259,6 +266,7 @@ export const tools: Anthropic.Tool[] = [
         month: MONTH,
         send_at: SEND_AT,
         repeat: REPEAT,
+        repeat_times: REPEAT_TIMES,
         nothing_to_add: NOTHING_TO_ADD,
       },
       required: ["nothing_to_add"],
@@ -322,7 +330,14 @@ const summarisePlan = (plan: IPayPlan, totals: ShownPlan) => {
     ...(plan.sendAt
       ? {
           to_be_sent_on: whenText(plan.sendAt),
-          ...(plan.repeat ? { then_repeats: plan.repeat } : {}),
+          ...(plan.repeat
+            ? {
+                then_repeats: plan.repeat,
+                ...(plan.repeatTimes
+                  ? { payments_in_all: plan.repeatTimes }
+                  : { goes_on: "until they stop it; the message says so" }),
+              }
+            : {}),
           not_scheduled_yet:
             "It is scheduled only when they tap the Schedule button under the message, and the system then says so itself.",
         }
@@ -628,7 +643,10 @@ const staffReport = async (): Promise<ReportFile> => {
 const moveScheduled = async (args: Args, context: ChatContext, actions: ChatActions) => {
   const to = payPlanService.sendTime(args.send_at);
   if (!to) throw new BadRequestError("Give the new day and time");
-  const plan = await payPlanService.findForChat(String(args.plan_id), context.chatId);
+  const plan = await payPlanService.findForChat(
+    String(args.plan_id),
+    context.isOwner ? null : context.chatId
+  );
   if (plan.status !== "scheduled") throw new BadRequestError("That one is not scheduled");
   await actions.askToMove(plan, to);
   return {
@@ -639,7 +657,9 @@ const moveScheduled = async (args: Args, context: ChatContext, actions: ChatActi
 
 const showScheduled = async (args: Args, context: ChatContext, actions: ChatActions) => {
   const all = await payPlanService.scheduledPlans();
-  const here = all.filter((plan) => plan.chatId === context.chatId);
+  // An owner is shown, and may stop, what anyone has scheduled.
+  const here = all.filter((plan) => context.isOwner || plan.chatId === context.chatId);
+  const others = all.filter((plan) => !here.includes(plan));
   const wasShown = args.show_to_user !== false;
   if (wasShown) await actions.showScheduled(here);
 
@@ -649,6 +669,10 @@ const showScheduled = async (args: Args, context: ChatContext, actions: ChatActi
       plan_id: String(plan._id),
       to_be_sent_on: plan.sendAt ? whenText(plan.sendAt) : "",
       ...(plan.repeat ? { repeats: plan.repeat } : {}),
+      ...(plan.repeat && plan.repeatTimes
+        ? { still_to_go: plan.repeatTimes - (plan.occurrence ?? 0) }
+        : {}),
+      ...(plan.chatId === context.chatId ? {} : { scheduled_from_another_chat: true }),
       people: payable.length,
       amount: naira(payable.reduce((sum, line) => sum + line.amountKobo, 0)),
       names: payable.slice(0, 20).map((line) => line.name),
@@ -657,9 +681,7 @@ const showScheduled = async (args: Args, context: ChatContext, actions: ChatActi
   return {
     [wasShown ? "shown_to_user_with_cancel_buttons" : "scheduled_from_this_chat"]:
       here.map(describe),
-    scheduled_by_others_from_their_own_chat: all
-      .filter((plan) => plan.chatId !== context.chatId)
-      .map(describe),
+    scheduled_by_others_from_their_own_chat: others.map(describe),
     ...(all.length === 0 ? { nothing_is_scheduled: true } : {}),
   };
 };
@@ -732,7 +754,7 @@ const draftPayRun = async (args: Args, context: ChatContext, actions: ChatAction
     context,
     people,
     Boolean(args.amounts_in_thousands),
-    payPlanService.sendWhen(args.send_at, args.repeat)
+    payPlanService.sendWhen(args.send_at, args.repeat, args.repeat_times)
   );
   const totals = await actions.showPlan(plan, { replacedCards });
 
@@ -759,7 +781,7 @@ const draftFromMonth = async (args: Args, context: ChatContext, actions: ChatAct
   const { plan, replacedCards, leftOut } = await payPlanService.draftFromMonth(
     context,
     args.month ? String(args.month) : undefined,
-    payPlanService.sendWhen(args.send_at, args.repeat)
+    payPlanService.sendWhen(args.send_at, args.repeat, args.repeat_times)
   );
   const totals = await actions.showPlan(plan, { replacedCards });
   return {

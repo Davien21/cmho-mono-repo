@@ -4,9 +4,11 @@ import {
   ITransaction,
   TransactionStatus,
 } from "../transactions/transactions.types";
-import { PAYROLL_TIMEZONE } from "../transactions/transactions.service";
-import { escapeHtml, naira, people } from "./format";
+import { dayText, escapeHtml, naira, people, timeParts, whenText } from "./format";
+
+export { whenText };
 import {
+  ALSO_SCHEDULED,
   ONE_NAME_ONLY,
   HARD_TO_READ,
   HELD_UNDER,
@@ -22,7 +24,7 @@ import {
   payableLines,
 } from "./pay-plan.model";
 import { DAILY_LIMIT_KOBO } from "./pay-plan.service";
-import type { PlanTotals, SplitPart } from "./pay-plan.service";
+import type { PaidSince, PlanTotals, SplitPart } from "./pay-plan.service";
 import type { StaffChangeOutcome } from "./staff-change.service";
 import {
   IStaffChange,
@@ -76,29 +78,6 @@ const splitIntoMessages = (blocks: string[]) => {
   return messages;
 };
 
-const timeParts = (date: Date, length: "long" | "short") => {
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone: PAYROLL_TIMEZONE,
-    weekday: length,
-    day: "numeric",
-    month: length,
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
-  }).formatToParts(date);
-  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
-  return {
-    day: `${part("weekday")} ${part("day")} ${part("month")}`,
-    time: `${part("hour")}:${part("minute")} ${part("dayPeriod").toLowerCase()}`,
-  };
-};
-
-/** "Friday 2 January at 9:00 am", in Lagos time. */
-export const whenText = (date: Date) => {
-  const { day, time } = timeParts(date, "long");
-  return `${day} at ${time}`;
-};
-
 const whenShort = (date: Date) => {
   const { day, time } = timeParts(date, "short");
   return `${day}, ${time}`;
@@ -109,7 +88,11 @@ const everySo = (plan: IPayPlan) => (plan.repeat === "weekly" ? "every week" : "
 /** "on Friday 2 January at 9:00 am", or "every month, starting Friday 2 January at 9:00 am". */
 const onWhen = (plan: IPayPlan) => {
   const when = whenText(plan.sendAt ?? new Date());
-  return plan.repeat ? `${everySo(plan)}, starting ${when}` : `on ${when}`;
+  if (!plan.repeat) return `on ${when}`;
+  // A repeat with no end is said to have none, so "for three weeks" is never taken as read.
+  return plan.repeatTimes
+    ? `${everySo(plan)}, ${plan.repeatTimes} times, starting ${when}`
+    : `${everySo(plan)} until you stop it, starting ${when}`;
 };
 
 const heading = (plan: IPayPlan) =>
@@ -153,28 +136,50 @@ export const moveButtons = (plan: IPayPlan, to: Date): InlineKeyboard => [
 export const renderSkipped = (plan: IPayPlan, skipped: Date) =>
   `Okay, I'll skip ${timeParts(skipped, "long").day}. The next one is on ${whenText(plan.sendAt ?? new Date())}.`;
 
+/** How many of a counted repeat are still to go, the coming one included. Null: no end set. */
+const stillToGo = (plan: IPayPlan) =>
+  plan.repeat && plan.repeatTimes ? plan.repeatTimes - (plan.occurrence ?? 0) : null;
+
+/** Who is not being paid from a scheduled payment this time, and why. */
+export const renderLeftOut = (plan: IPayPlan) =>
+  plan.lines
+    .filter((line) => line.blockedReason)
+    .slice(0, MAX_BLOCKED_ROWS)
+    .map((line) => escapeHtml(`Left out this time: ${line.name}. ${line.blockedReason}.`));
+
+export const renderStoppedLater = () =>
+  "Okay, stopped. Nothing more will be sent after the one that has already gone out.";
+
+export const renderAlreadyGone = (next: IPayPlan) =>
+  `That one has already gone out. The next one is on ${whenText(next.sendAt ?? new Date())}.`;
+
 /** Said about an hour before a scheduled payment goes out. */
-export const renderReminder = (plan: IPayPlan, totals: PlanTotals) => {
+export const renderReminder = (plan: IPayPlan, totals: PlanTotals, paid: PaidSince[] = []) => {
   const { time } = timeParts(plan.sendAt ?? new Date(), "long");
-  const blocked = plan.lines.filter((line) => line.blockedReason);
+  const left = stillToGo(plan);
   const cautions = payableLines(plan).flatMap((line) =>
     cautionsOf(line).map((note) => `${line.name}: ${note.replace(/^⚠️\s*/, "")}`)
   );
   return [
-    `Reminder: at ${time} I'll send ${toWhom(plan)}${plan.repeat ? `, as I do ${everySo(plan)}` : ""}.`,
+    `Reminder: at ${time} I'll send ${toWhom(plan)}${plan.repeat ? `, as I do ${everySo(plan)}` : ""}.${left === 1 ? " This is the last one." : ""}`,
+    ...paid
+      .slice(0, MAX_BLOCKED_ROWS)
+      .map((one) =>
+        escapeHtml(
+          `⚠️ ${one.name} was already paid ${naira(one.amountKobo)} on ${dayText(one.paidAt)}, so I'll ask before sending this.`
+        )
+      ),
     ...(totals.overLimitKobo > 0
       ? [`${overLimitLine(totals, plan)} It won't be sent unless that changes.`]
       : totals.shortKobo > 0
         ? [`Top up at least ${naira(totals.shortKobo)} before then, or it won't be sent.`]
         : []),
-    ...blocked
-      .slice(0, MAX_BLOCKED_ROWS)
-      .map((line) => escapeHtml(`Left out this time: ${line.name}. ${line.blockedReason}.`)),
+    ...renderLeftOut(plan),
     ...cautions.slice(0, MAX_BLOCKED_ROWS).map((caution) => escapeHtml(`⚠️ ${caution}.`)),
   ].join("\n");
 };
 
-export const renderScheduledItem = (plan: IPayPlan) => {
+export const renderScheduledItem = (plan: IPayPlan, scheduledBy?: string) => {
   const names = payableLines(plan).map((line) => line.name);
   const listed =
     names.length > 1
@@ -183,7 +188,10 @@ export const renderScheduledItem = (plan: IPayPlan) => {
   const title = plan.repeat
     ? `${startOfSentence(everySo(plan))}, next on ${whenText(plan.sendAt ?? new Date())}`
     : `Scheduled for ${whenText(plan.sendAt ?? new Date())}`;
-  return `<b>${title}</b>\n${toWhom(plan)}${listed}`;
+  const left = stillToGo(plan);
+  const more = left === null ? "" : left === 1 ? "\nThis is the last one." : `\n${left} still to go.`;
+  const by = scheduledBy ? `\nScheduled by ${escapeHtml(scheduledBy)}` : "";
+  return `<b>${title}</b>\n${toWhom(plan)}${listed}${more}${by}`;
 };
 
 export const renderUnscheduled = (plan: IPayPlan) =>
@@ -273,6 +281,12 @@ const cautionOf = (line: IPayPlanLine, note: string) => {
   }
   if (note.startsWith(HELD_UNDER)) {
     return `the bank has this account under ${note.slice(HELD_UNDER.length)}, not ${name}. Is it the right account?`;
+  }
+  if (note.startsWith(ALSO_SCHEDULED)) {
+    return `${name} is also scheduled to get ${note.slice(ALSO_SCHEDULED.length)}. Both will be sent unless you cancel one.`;
+  }
+  if (note.startsWith(PAID_TODAY) && note.includes(" on ")) {
+    return `${name} was already paid ${naira(line.amountKobo)}${note.slice(note.indexOf(" on "))}, after this was scheduled. Is this a second payment?`;
   }
   if (note.startsWith(PAID_TODAY) && note.endsWith("today")) {
     return `${name} was already paid ${naira(line.amountKobo)} today. Is this a second payment?`;

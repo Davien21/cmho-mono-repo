@@ -102,12 +102,29 @@ button. Scheduling is allowed before the money is in; the message says how much 
 A scheduled plan can be moved to another time: the model asks with `move_scheduled`, the
 system shows the old and new time, and a tap moves it (the new time rides in the button).
 
-A plan with `repeat` (weekly or monthly) is approved once, with one tap. Each time it comes
-due the next one is created first (its pay run key is made from the series and its place in
-it, so this cannot happen twice), then this one is sent. From the second time on, its people
-are brought up to date before it is announced or sent (`refreshLines`): the bank account now
-on record, anyone no longer on record, anyone with a payment not finished; amounts stay as
-approved. Its buttons are "Skip this one" and "Stop repeating".
+A plan with `repeat` (weekly or monthly) is approved once, with one tap. It goes on until it is
+stopped, and its message says so, unless a number of payments was given (`repeatTimes`). Each
+time it comes due the next one is created first (its pay run key is made from the series and
+its place in it, so this cannot happen twice), then this one is sent. From the second time on,
+its people are checked again before it is announced or sent (`refreshLines`): anyone no longer
+on record, anyone with a payment not finished, and anyone whose bank account on record is no
+longer the one approved is left out, and the chat is told who and why. Amounts and accounts
+stay as approved. Its buttons are "Skip this one" and "Stop repeating"; "Stop repeating" on the
+message of an earlier payment stops what is left of the series.
+
+What a scheduled plan is checked for beyond a Pay tap, because nobody is there when it goes:
+
+- **Paid since.** If someone on it was sent the same amount after its message was drawn, by
+  anything but its own series, it is not sent (`paidSince`): it comes back with a Pay button
+  and the reason. The reminder says so an hour ahead.
+- **Scheduled twice.** A new request never replaces a scheduled one. A request for later is
+  marked under each person who already has a scheduled payment, and a request to send now
+  under each person scheduled for the same amount; the system then says "Both will be sent
+  unless you cancel one".
+- **Who scheduled it.** The tap stands only while the person who tapped is still let in. When
+  they are not, the plan is cancelled at its reminder or its time and the people in
+  `TELEGRAM_ALLOWED_USER_IDS` are told. Those people can also see, cancel, skip and move what
+  anyone scheduled; everyone else only their own. The person whose payment was changed is told.
 
 About an hour before any scheduled plan goes out the chat gets a reminder with those buttons
 (`claimReminders`), unless it was scheduled within 75 minutes of its time.
