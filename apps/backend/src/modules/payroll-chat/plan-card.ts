@@ -400,7 +400,8 @@ export const renderStaffDone = ({ done, notDone }: StaffChangeOutcome) => {
     remove: "is off the list",
   } as const;
   const lines = done.map(
-    (item) => `${item.set.name ?? item.name} ${outcome[item.action]}.`
+    // A removal is stored with no `set` at all: Mongoose drops the empty object.
+    (item) => `${item.set?.name ?? item.name} ${outcome[item.action]}.`
   );
   const problems = notDone.map(
     ({ name, reason }) => `${name} was not changed: ${reason.replace(/\.$/, "")}.`
