@@ -955,6 +955,8 @@ class PayrollChatBot {
           chatId,
           plan ? renderUnscheduled(plan) : await this.whyNotCancelled(id, chatId)
         );
+      } else if (action === "split") {
+        await this.split(chatId, userId, firstName, id, message.message_id);
       } else if (action === "skip") {
         const skipped = await payPlanService.skip(id, chatId);
         await telegramClient.removeButtons(chatId, message.message_id);
@@ -1094,6 +1096,41 @@ class PayrollChatBot {
       `${firstName.trim() || "Someone"} scheduled a payment of ${naira(sumKobo)} to ${people(lines.length)} for ${whenText(plan.sendAt ?? new Date())} from this payroll chat.`,
       userId
     );
+  }
+
+  /**
+   * Carries out the split offered on a plan that was over the daily limit: the part for now
+   * is paid as a tap on Pay would pay it, and each later part is confirmed as scheduled.
+   */
+  private async split(
+    chatId: number,
+    userId: number,
+    firstName: string,
+    planId: string,
+    cardMessageId: number
+  ) {
+    const { now, later } = await payPlanService.split(planId, chatId, userId);
+    await telegramClient.removeButtons(chatId, cardMessageId).catch(() => undefined);
+
+    if (now) {
+      await this.pay(chatId, userId, firstName, String(now._id), cardMessageId);
+      // A part that could not start is still waiting, and needs its own button to be paid.
+      const after = await payPlanService.findForChat(String(now._id), chatId);
+      if (after.status === PayPlanStatus.DRAFT) await this.actionsFor(chatId).showPlan(after);
+    }
+    for (const plan of later) {
+      await this.tell(chatId, renderScheduled(plan), scheduledButtons(plan));
+    }
+
+    const laterKobo = later
+      .flatMap((plan) => payableLines(plan))
+      .reduce((sum, line) => sum + line.amountKobo, 0);
+    if (later.length > 0) {
+      await this.tellOwners(
+        `${firstName.trim() || "Someone"} scheduled ${naira(laterKobo)} in ${later.length === 1 ? "a payment" : `${later.length} payments`} for later days from this payroll chat.`,
+        userId
+      );
+    }
   }
 
   /**

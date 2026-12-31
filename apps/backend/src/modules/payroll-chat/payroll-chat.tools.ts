@@ -343,8 +343,9 @@ const summarisePlan = (plan: IPayPlan, totals: ShownPlan) => {
     short_by: totals.shortKobo > 0 ? naira(totals.shortKobo) : null,
     ...(totals.overLimitKobo > 0
       ? {
-          over_the_daily_limit:
-            "It goes over what can be sent in one day, so the message has no button to send it and says so. They can send fewer people today, or send the rest on another day.",
+          over_the_daily_limit: totals.split
+            ? "It goes over what can be sent in one day. The message says so and offers to split it across days, with one button to accept that and one to cancel. Reply \"-\"."
+            : "It goes over what can be sent in one day, so the message has no button to send it and says so. They can send fewer people today, or send the rest on another day.",
           daily_limit: naira(DAILY_LIMIT_KOBO),
           already_counted_that_day: naira(totals.usedOfLimitKobo),
         }

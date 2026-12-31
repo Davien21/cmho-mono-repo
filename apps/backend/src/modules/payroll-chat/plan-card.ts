@@ -22,7 +22,7 @@ import {
   payableLines,
 } from "./pay-plan.model";
 import { DAILY_LIMIT_KOBO } from "./pay-plan.service";
-import type { PlanTotals } from "./pay-plan.service";
+import type { PlanTotals, SplitPart } from "./pay-plan.service";
 import type { StaffChangeOutcome } from "./staff-change.service";
 import {
   IStaffChange,
@@ -217,8 +217,28 @@ export const overLimitLine = (totals: PlanTotals, plan: Pick<IPayPlan, "sendAt">
     : `This goes over today's ${limit} limit: ${used} has gone out today, which leaves ${left}.`;
 };
 
+const sumOf = (lines: IPayPlanLine[]) => lines.reduce((sum, line) => sum + line.amountKobo, 0);
+
+/** The offer to spread a plan that is over the limit across days, in list order. */
+const splitOffer = (split: SplitPart[]) => {
+  if (split.length === 1) {
+    return `I can send it on ${whenText(split[0].sendAt ?? new Date())} instead.`;
+  }
+  const rows = split.map((part, index) => {
+    const when = part.sendAt ? startOfSentence(whenText(part.sendAt)) : "Now";
+    const ordinal = index === 0 ? "the first" : "the next";
+    const who =
+      part.lines.length === 1 ? `${ordinal} person` : `${ordinal} ${people(part.lines.length)}`;
+    return `• ${when}: ${who} · ${naira(sumOf(part.lines))}`;
+  });
+  return ["I can split it for you:", ...rows].join("\n");
+};
+
 const moneyLine = (totals: PlanTotals, plan: IPayPlan) => {
-  if (totals.overLimitKobo > 0) return overLimitLine(totals, plan);
+  if (totals.overLimitKobo > 0) {
+    const offer = totals.split ? `\n\n${splitOffer(totals.split)}` : "";
+    return `${overLimitLine(totals, plan)}${offer}`;
+  }
   if (totals.shortKobo > 0 && !plan.sendAt) return shortfallLine(totals.shortKobo);
   const charges = `${naira(totals.chargesKobo)} bank ${totals.payCount === 1 ? "charge" : "charges"}`;
   // A payment for later can be approved before the money is in, so it is a reminder here.
@@ -356,7 +376,16 @@ export const planButtons = (
 ): InlineKeyboard | undefined => {
   if (totals.payCount === 0) return undefined;
   const cancel = { text: "Cancel", callback_data: `cancel:${plan._id}` };
-  if (totals.overLimitKobo > 0) return [[cancel]];
+  if (totals.overLimitKobo > 0) {
+    if (!totals.split) return [[cancel]];
+    const [first] = totals.split;
+    const accept = first.sendAt
+      ? totals.split.length === 1
+        ? `Schedule for ${whenShort(first.sendAt)}`
+        : "Schedule it like this"
+      : `Pay ${naira(sumOf(first.lines))} now, schedule the rest`;
+    return [[{ text: accept, callback_data: `split:${plan._id}` }], [cancel]];
+  }
   if (plan.sendAt) {
     return [
       [

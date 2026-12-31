@@ -82,6 +82,12 @@ reason and no button to send it. `open()` checks again at the moment of sending,
 a tap after other payments went out, and scheduled and repeating plans. Pay runs started from
 the portal are counted but not stopped: that check lives in the chat only.
 
+A waiting plan that is over the limit is shown with an offer to split it (`suggestSplit`): as
+many people as fit on its day, in list order, then the next ones on the following days, at
+nine in the morning for a plan that was to be paid now. One button accepts and one cancels.
+Accepting (`split`) is the approval for every part: the part for now is started as a Pay tap
+would start it, and each later part is stored as scheduled with its own "Cancel it".
+
 ## Payments for later
 
 A request with a day or a time is stored with `sendAt`, and its message carries a Schedule

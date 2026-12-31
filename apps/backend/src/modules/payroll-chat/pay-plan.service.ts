@@ -126,7 +126,19 @@ export interface PlanTotals {
   /** What has gone out, or is set to go out, on the day this plan would be sent. */
   usedOfLimitKobo: number;
   overLimitKobo: number;
+  /** How a waiting plan that is over the limit could be spread over days, when it can be. */
+  split: SplitPart[] | null;
 }
+
+/** One day's share of a plan too big for one day. `sendAt` is null for the part to pay now. */
+export interface SplitPart {
+  sendAt: Date | null;
+  lines: IPayPlanLine[];
+}
+
+const MAX_SPLIT_DAYS = 14;
+const WAS_SPLIT = "Split across days";
+const SPLIT_HOUR = 9;
 
 // The most that can leave the account in one day. Bank charges are counted in, so the chat
 // stops a little early rather than a little late.
@@ -241,8 +253,115 @@ class PayPlanService {
     return others.reduce((sum, other) => sum + withCharges(payableLines(other)), 0);
   }
 
+  /**
+   * Spreads a plan that is over the daily limit across days, in list order: as many as fit
+   * on its own day, the next ones on the day after, and so on. A plan to pay now continues
+   * at nine the next morning; one for later keeps its time of day. Null when it cannot help:
+   * a repeating plan, or one person whose amount is more than a whole day allows.
+   */
+  async suggestSplit(
+    plan: Pick<IPayPlan, "lines"> & Partial<Pick<IPayPlan, "_id" | "sendAt" | "repeat">>
+  ): Promise<SplitPart[] | null> {
+    if (plan.repeat) return null;
+    const first = plan.sendAt ?? null;
+    const today = dayOf(new Date()).$gte.getTime();
+    const momentOf = (day: number) =>
+      first
+        ? new Date(first.getTime() + day * DAY_MS)
+        : new Date(today + day * DAY_MS + SPLIT_HOUR * HOUR_MS);
+    const roomOn = async (day: number) => {
+      if (day === 0 && !first) return DAILY_LIMIT_KOBO - (await this.sentOn(new Date()));
+      const moment = momentOf(day);
+      return (
+        DAILY_LIMIT_KOBO - (await this.sentOn(moment)) - (await this.scheduledOn(moment, plan._id))
+      );
+    };
+
+    const parts: SplitPart[] = [];
+    let day = 0;
+    let room = await roomOn(0);
+    let share: IPayPlanLine[] = [];
+    const close = () => {
+      if (share.length > 0) {
+        parts.push({ sendAt: day === 0 && !first ? null : momentOf(day), lines: share });
+      }
+      share = [];
+    };
+    for (const line of payableLines(plan)) {
+      const cost = line.amountKobo + PAYOUT_FEE_KOBO;
+      if (cost > DAILY_LIMIT_KOBO) return null;
+      while (cost > room) {
+        close();
+        day += 1;
+        if (day > MAX_SPLIT_DAYS) return null;
+        room = await roomOn(day);
+      }
+      share.push(line);
+      room -= cost;
+    }
+    close();
+
+    const isAsAsked =
+      parts.length === 1 && (parts[0].sendAt?.getTime() ?? null) === (first?.getTime() ?? null);
+    return parts.length === 0 || isAsAsked ? null : parts;
+  }
+
+  /**
+   * Carries out the split shown on a waiting plan. The tap that asks for it is the approval
+   * for every part: the plan is closed, each later part is stored as scheduled, and the part
+   * for now comes back as a waiting plan for the caller to start at once.
+   */
+  async split(planId: string, chatId: number, userId: number) {
+    const waiting = { _id: planId, chatId, status: PayPlanStatus.DRAFT };
+    const plan = Types.ObjectId.isValid(planId)
+      ? await PayPlan.findOneAndUpdate(
+          { ...waiting, expiresAt: { $gt: new Date() } },
+          { $set: { status: PayPlanStatus.STARTING } },
+          { new: true }
+        ).lean<IPayPlan>()
+      : null;
+    if (!plan) {
+      throw new BadRequestError(await this.whyNotWaiting(await this.findForChat(planId, chatId)));
+    }
+
+    const parts = await this.suggestSplit(plan);
+    if (!parts) {
+      await PayPlan.updateOne({ _id: plan._id }, { $set: { status: PayPlanStatus.DRAFT } });
+      throw new BadRequestError(
+        "Things have changed since I showed this, so I haven't done anything. Ask me again."
+      );
+    }
+
+    const made = await PayPlan.create(
+      parts.map((part) => ({
+        chatId,
+        requestedBy: plan.requestedBy,
+        mode: plan.mode,
+        source: plan.source,
+        lines: part.lines,
+        payRunKey: `tg-${new Types.ObjectId()}`,
+        expiresAt: new Date(Date.now() + PLAN_LIFETIME_MS),
+        sendAt: part.sendAt,
+        status: part.sendAt ? PayPlanStatus.SCHEDULED : PayPlanStatus.DRAFT,
+        scheduledBy: part.sendAt ? userId : null,
+        scheduledAt: part.sendAt ? new Date() : null,
+      }))
+    );
+    await PayPlan.updateOne(
+      { _id: plan._id },
+      { $set: { status: PayPlanStatus.CANCELLED, failureReason: WAS_SPLIT } }
+    );
+
+    const plans = made.map((doc) => doc.toObject() as IPayPlan);
+    return {
+      now: plans.find((part) => !part.sendAt) ?? null,
+      later: plans.filter((part) => part.sendAt),
+    };
+  }
+
   async totals(
-    plan: Pick<IPayPlan, "lines"> & Partial<Pick<IPayPlan, "_id" | "sendAt">>
+    plan: Pick<IPayPlan, "lines"> &
+      Partial<Pick<IPayPlan, "_id" | "sendAt" | "status" | "repeat">>
   ): Promise<PlanTotals> {
     const lines = payableLines(plan);
     const salariesKobo = lines.reduce((sum, line) => sum + line.amountKobo, 0);
@@ -255,6 +374,8 @@ class PayPlanService {
       plan.sendAt ? this.scheduledOn(plan.sendAt, plan._id) : 0,
     ]);
     const usedOfLimitKobo = sentKobo + scheduledKobo;
+    const overLimitKobo = Math.max(0, usedOfLimitKobo + totalKobo - DAILY_LIMIT_KOBO);
+    const isWaiting = plan.status === PayPlanStatus.DRAFT;
 
     return {
       payCount: lines.length,
@@ -265,7 +386,8 @@ class PayPlanService {
       availableKobo,
       shortKobo: Math.max(0, totalKobo - availableKobo),
       usedOfLimitKobo,
-      overLimitKobo: Math.max(0, usedOfLimitKobo + totalKobo - DAILY_LIMIT_KOBO),
+      overLimitKobo,
+      split: overLimitKobo > 0 && isWaiting ? await this.suggestSplit(plan) : null,
     };
   }
 
@@ -1122,6 +1244,9 @@ class PayPlanService {
     }
     if (plan.status === PayPlanStatus.DRAFT) {
       return "It's been over an hour, so I haven't sent this. Ask me again when you're ready.";
+    }
+    if (plan.status === PayPlanStatus.CANCELLED && plan.failureReason === WAS_SPLIT) {
+      return "That's already done.";
     }
     if (plan.status === PayPlanStatus.CANCELLED) {
       const newer = await PayPlan.exists({ chatId: plan.chatId, _id: { $gt: plan._id } });
