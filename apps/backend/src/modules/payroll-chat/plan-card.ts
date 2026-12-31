@@ -188,13 +188,18 @@ const cautionOf = (line: IPayPlanLine, note: string) => {
  * system in fixed words, so a changed account or a repeat is raised the same way every time.
  */
 export const renderCautions = (plan: IPayPlan): string | null => {
-  const said = payableLines(plan).flatMap((line) =>
+  const raised = payableLines(plan).flatMap((line) =>
     cautionsOf(line)
       .filter((note) => note !== LISTED_TWICE)
-      .map((note) => cautionOf(line, note))
+      .map((note) => ({ note, words: cautionOf(line, note) }))
   );
+  const said = raised.map(({ words }) => words);
   if (said.length === 0) return null;
-  if (said.length === 1) return escapeHtml(`One thing before you pay: ${said[0]}`);
+  if (said.length === 1) {
+    // A name taken from one word is a plain question, asked without the lead-in.
+    const isNameQuestion = raised[0].note.startsWith(ONE_NAME_ONLY);
+    return escapeHtml(isNameQuestion ? said[0] : `One thing before you pay: ${said[0]}`);
+  }
   const shown = said.slice(0, MAX_BLOCKED_ROWS).map((words) => `• ${startOfSentence(words)}`);
   return escapeHtml(
     ["A few things to check before you pay:", ...shown, ...andMore(shown.length, said.length)].join(
